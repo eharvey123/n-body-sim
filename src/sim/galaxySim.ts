@@ -1,0 +1,2160 @@
+import {
+  ColorMode,
+  GalaxyPhase,
+  SelectedBodyInfo,
+  SimConfig,
+  SimStats,
+} from '../types';
+import { createRng, generateProtogalacticCloud } from './initialConditions';
+import { computeMassSummary, MassSummary } from './massDistribution';
+import {
+  MERGE_RAD_MIN_KPC,
+  MergerFlashEvent,
+  MergerSolver,
+  mergeRadiusToPhys,
+} from './mergers';
+import { ShortRangeP3M } from './p3m';
+import { ParticleMeshSolver } from './pmSolver';
+import { computeScaleRegime, ScaleRegime } from './scaleRegime';
+import { buildRotationCurves, integratePreviewArc } from './telemetry';
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+export const TRAIL_MAX_BODIES = 160;
+export const TRAIL_LEN = 6144;
+export const TRAIL_TOTAL_SLOTS = TRAIL_MAX_BODIES * TRAIL_LEN;
+export const TRAIL_POOL_MAX_SLOTS = 3_276_800;
+export const TRAIL_MAX_RING_LEN = 327680;
+export const MAX_RENDER_TRAIL_SEGMENTS = 120_000;
+
+/**
+ * Computes per-star trail ring length scaled adaptively up to 10x for long trail durations,
+ * bounded by TRAIL_POOL_MAX_SLOTS across active tracked bodies.
+ */
+export function computeTrailRingLen(
+  trackedCount: number,
+  trailDurationFrac = 1.0
+): number {
+  const t = Math.max(1, Math.min(TRAIL_MAX_BODIES, trackedCount));
+  const durBoost =
+    1 + 9 * clamp((trailDurationFrac - 0.04) / 0.56, 0, 1);
+  const baseRing = Math.min(
+    32768,
+    Math.max(TRAIL_LEN, Math.floor(TRAIL_TOTAL_SLOTS / t))
+  );
+  const desired = Math.round(baseRing * durBoost);
+  const maxByPool = Math.max(
+    TRAIL_LEN,
+    Math.floor(TRAIL_POOL_MAX_SLOTS / t)
+  );
+  return Math.min(
+    TRAIL_MAX_RING_LEN,
+    maxByPool,
+    Math.max(TRAIL_LEN, desired)
+  );
+}
+
+const STELLAR_PALETTE: [number, number, number][] = [
+  [0.68, 0.86, 1.38],
+  [1.32, 0.96, 0.56],
+  [1.26, 0.62, 0.42],
+  [0.74, 1.08, 1.32],
+  [1.18, 0.82, 1.24],
+];
+
+/**
+ * Hybrid N-Body Simulation engine spanning 2-body Keplerian binaries,
+ * few-body star systems, open clusters, dwarf galaxies, and 400B-star galaxies,
+ * supporting customizable body mass distributions.
+ */
+export class GalaxySimulation {
+  config: SimConfig;
+  regime: ScaleRegime;
+  count: number;
+  timeValue = 0;
+  adaptiveTimestep = true;
+  shortRangeP3M = true;
+  corotatingFrame = false;
+  mergersEnabled = false;
+  mergeRadiusKpc = MERGE_RAD_MIN_KPC;
+  mergedCount = 0;
+  private lastAdaptiveFactor = 1;
+  private stepCounter = 0;
+  private initialEnergy = 0;
+  private readonly subAccScratch = new Float32Array(3);
+  private readonly p3m = new ShortRangeP3M();
+  private readonly mergerSolver = new MergerSolver();
+  private pendingFlashes: MergerFlashEvent[] = [];
+  private massSampleScratch = new Float32Array(1024);
+  private mergerStatsTick = 0;
+
+  pos: Float32Array;
+  vel: Float32Array;
+  acc: Float32Array;
+  mass: Float32Array;
+  rho: Float32Array;
+  type: Uint8Array;
+  ignition: Float32Array;
+  starburst: Float32Array;
+  sizeFactor: Float32Array;
+
+  private totalBaryonMass = 10;
+  private refRho = 1e-4;
+  private massSummary: MassSummary = {
+    min: 1,
+    max: 1,
+    median: 1,
+    ratio: 1,
+    histogram: new Array(16).fill(0),
+  };
+  private readonly pm: ParticleMeshSolver;
+  private radiiScratch: Float32Array;
+  private initialFlatness = 0.5;
+
+  private trailPos = new Float32Array(TRAIL_TOTAL_SLOTS * 3);
+  private trailTimes = new Float64Array(32768);
+  private trailIsBonus = new Uint8Array(32768);
+  private readonly trailIndices = new Uint32Array(TRAIL_MAX_BODIES);
+  private readonly trailBodySpawnTime = new Float64Array(TRAIL_MAX_BODIES);
+  private trailTrackedCount = 0;
+  private trailRingLen = TRAIL_LEN;
+  private customTrailCursor = 0;
+  private trailHead = 0;
+  private trailSamples = 0;
+  private lastTrailSampleTime = 0;
+  private trackedTurnAccum = 0;
+  private bonusSamplesInRing = 0;
+  private trailDurationFrac = 0.035;
+  private trailDurationPhys = 0;
+
+  selectedBodyIdx: number | null = null;
+  private selectedTrailPos = new Float32Array(32768 * 3);
+  private selectedFollowSince = -1e9;
+
+  constructor(config: SimConfig) {
+    this.config = { ...config };
+    this.regime = computeScaleRegime(this.config);
+    this.count = this.regime.effectiveBodies;
+    this.pm = new ParticleMeshSolver(
+      64,
+      64,
+      32,
+      this.regime.radiusPhys,
+      this.regime.G
+    );
+
+    this.pos = new Float32Array(this.count * 3);
+    this.vel = new Float32Array(this.count * 3);
+    this.acc = new Float32Array(this.count * 3);
+    this.mass = new Float32Array(this.count);
+    this.rho = new Float32Array(this.count);
+    this.type = new Uint8Array(this.count);
+    this.ignition = new Float32Array(this.count);
+    this.starburst = new Float32Array(this.count);
+    this.sizeFactor = new Float32Array(this.count);
+    this.radiiScratch = new Float32Array(this.count);
+
+    this.reset(this.config);
+  }
+
+  reset(nextConfig?: SimConfig): void {
+    if (nextConfig) {
+      this.config = { ...nextConfig };
+    }
+    this.regime = computeScaleRegime(this.config);
+    const targetCount = this.regime.effectiveBodies;
+
+    if (targetCount !== this.count) {
+      this.count = targetCount;
+      this.pos = new Float32Array(targetCount * 3);
+      this.vel = new Float32Array(targetCount * 3);
+      this.acc = new Float32Array(targetCount * 3);
+      this.mass = new Float32Array(targetCount);
+      this.rho = new Float32Array(targetCount);
+      this.type = new Uint8Array(targetCount);
+      this.ignition = new Float32Array(targetCount);
+      this.starburst = new Float32Array(targetCount);
+      this.sizeFactor = new Float32Array(targetCount);
+      this.radiiScratch = new Float32Array(targetCount);
+    }
+
+    this.timeValue = 0;
+    this.mergedCount = 0;
+    this.pendingFlashes = [];
+    this.lastAdaptiveFactor = 1;
+    this.stepCounter = 0;
+    this.trailHead = 0;
+    this.trailSamples = 0;
+    this.lastTrailSampleTime = 0;
+    this.trackedTurnAccum = 0;
+    this.bonusSamplesInRing = 0;
+    this.customTrailCursor = 0;
+    this.trailBodySpawnTime.fill(-1e9);
+    this.selectedBodyIdx = null;
+    this.selectedFollowSince = -1e9;
+
+    // Select up to TRAIL_MAX_BODIES evenly strided representative tracers
+    const tracked = Math.min(this.count, TRAIL_MAX_BODIES);
+    this.trailTrackedCount = tracked;
+    const nextRingLen = computeTrailRingLen(tracked, this.trailDurationFrac);
+    this.ensureTrailStorage(tracked, nextRingLen);
+    this.trailRingLen = nextRingLen;
+    this.trailDurationPhys =
+      this.trailDurationFrac * this.regime.maxTrailDuration;
+    if (this.count <= TRAIL_MAX_BODIES) {
+      for (let i = 0; i < tracked; i++) {
+        this.trailIndices[i] = i;
+      }
+    } else {
+      for (let i = 0; i < tracked; i++) {
+        this.trailIndices[i] = Math.min(
+          this.count - 1,
+          Math.floor((i * this.count) / tracked)
+        );
+      }
+    }
+
+    this.pm.configureBox(this.regime.radiusPhys, this.regime.G);
+
+    const cloud = generateProtogalacticCloud(this.config, this.regime);
+    this.pos.set(cloud.pos);
+    this.vel.set(cloud.vel);
+    this.mass.set(cloud.mass);
+    this.type.set(cloud.type);
+    this.ignition.set(cloud.ignition);
+    this.starburst.set(cloud.starburst);
+    this.sizeFactor.set(cloud.sizeFactor);
+    this.totalBaryonMass = cloud.totalBaryonMass;
+    this.refRho = cloud.refRho;
+    this.massSummary = computeMassSummary(this.mass.subarray(0, this.count));
+
+    this.computeTotalAcceleration();
+    const eInit = this.computeEnergyTelemetry();
+    this.initialEnergy = eInit.totalEnergy;
+    const initStats = this.getStats(60);
+    this.initialFlatness = initStats.diskFlatness;
+
+    this.recordTrailSample();
+  }
+
+  private ensureCapacity(needed: number): void {
+    if (needed <= this.mass.length) return;
+    const newCap = Math.max(needed, this.mass.length + 64);
+
+    const growF32 = (old: Float32Array, stride: number) => {
+      const next = new Float32Array(newCap * stride);
+      next.set(old.subarray(0, this.count * stride));
+      return next;
+    };
+    const growU8 = (old: Uint8Array) => {
+      const next = new Uint8Array(newCap);
+      next.set(old.subarray(0, this.count));
+      return next;
+    };
+
+    this.pos = growF32(this.pos, 3);
+    this.vel = growF32(this.vel, 3);
+    this.acc = growF32(this.acc, 3);
+    this.mass = growF32(this.mass, 1);
+    this.rho = growF32(this.rho, 1);
+    this.type = growU8(this.type);
+    this.ignition = growF32(this.ignition, 1);
+    this.starburst = growF32(this.starburst, 1);
+    this.sizeFactor = growF32(this.sizeFactor, 1);
+    this.radiiScratch = new Float32Array(newCap);
+  }
+
+  /**
+   * Dynamically spawns a new star into the live simulation at (x, y, z)
+   * with initial velocity (vx, vy, vz) and mass scaled by massMultiplier.
+   */
+  addStar(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    massMultiplier = 1.0,
+    options?: { isBlackHole?: boolean }
+  ): void {
+    const prevCount = Math.max(1, this.count);
+    const avgBodyMass = this.totalBaryonMass / prevCount;
+    const mult = Math.max(0.01, massMultiplier);
+    const newMass = avgBodyMass * mult;
+    const isBH = Boolean(options?.isBlackHole);
+
+    this.ensureCapacity(this.count + 1);
+    const idx = this.count;
+    const idx3 = idx * 3;
+
+    this.pos[idx3] = x;
+    this.pos[idx3 + 1] = y;
+    this.pos[idx3 + 2] = z;
+
+    this.vel[idx3] = vx;
+    this.vel[idx3 + 1] = vy;
+    this.vel[idx3 + 2] = vz;
+
+    this.acc[idx3] = 0;
+    this.acc[idx3 + 1] = 0;
+    this.acc[idx3 + 2] = 0;
+
+    this.mass[idx] = newMass;
+    this.rho[idx] = this.refRho;
+    this.type[idx] = isBH ? 3 : mult >= 8 ? 1 : 0;
+    this.ignition[idx] = 1.0;
+    this.starburst[idx] = isBH ? 0.35 : 0.85;
+
+    const sizeMult = Math.pow(mult, 0.32);
+    this.sizeFactor[idx] = isBH
+      ? 4.6
+      : this.regime.kind === 'stellar'
+        ? clamp(2.1 * sizeMult, 1.5, 3.6)
+        : clamp(1.5 * sizeMult, 1.2, 3.2);
+
+    this.count += 1;
+    this.totalBaryonMass += newMass;
+    this.regime.effectiveBodies = this.count;
+    this.regime.baryonMass = this.totalBaryonMass;
+
+    if (this.config.starCount <= prevCount) {
+      this.config.starCount = this.count;
+    } else {
+      const starsPerBody = this.config.starCount / prevCount;
+      this.config.starCount += Math.max(1, Math.round(starsPerBody * mult));
+    }
+
+    // Assign a clean trail slot with spawn timestamp to avoid stray teleport lines
+    let b: number;
+    if (this.trailTrackedCount < TRAIL_MAX_BODIES) {
+      b = this.trailTrackedCount++;
+      const nextRingLen = computeTrailRingLen(
+        this.trailTrackedCount,
+        this.trailDurationFrac
+      );
+      if (
+        nextRingLen < this.trailRingLen ||
+        this.trailTrackedCount * this.trailRingLen * 3 > this.trailPos.length
+      ) {
+        this.compactTrailRingLen(nextRingLen, this.trailTrackedCount - 1);
+      }
+    } else {
+      b = TRAIL_MAX_BODIES - 32 + (this.customTrailCursor++ % 32);
+    }
+    this.trailIndices[b] = idx;
+    this.trailBodySpawnTime[b] = this.timeValue;
+    this.recordTrailSample();
+    this.lastTrailSampleTime = this.timeValue;
+    this.trackedTurnAccum = 0;
+
+    this.computeTotalAcceleration();
+    this.massSummary = computeMassSummary(this.mass.subarray(0, this.count));
+    this.initialEnergy = this.computeEnergyTelemetry().totalEnergy;
+  }
+
+  /**
+   * Spawns a gravitationally bound mini star cluster at (x, y, z) moving with velocity (vx, vy, vz).
+   */
+  addStarCluster(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    clusterCount = 120,
+    totalMassMultiplier = 60
+  ): void {
+    const k = Math.max(4, Math.round(clusterCount));
+    const prevCount = Math.max(1, this.count);
+    const avgBodyMass = this.totalBaryonMass / prevCount;
+    const totalNewMass = avgBodyMass * Math.max(1, totalMassMultiplier);
+    const starMass = totalNewMass / k;
+    const rCl = 0.08 * this.regime.radiusPhys;
+    const vDisp = Math.sqrt(
+      (this.regime.G * totalNewMass) / Math.max(1e-6, 1.4 * rCl)
+    );
+    const rng = createRng((this.stepCounter + prevCount) ^ 0x9e3779b9);
+
+    this.ensureCapacity(this.count + k);
+    for (let j = 0; j < k; j++) {
+      const idx = this.count + j;
+      const idx3 = idx * 3;
+      const u = Math.pow(rng(), 0.7);
+      const rad = rCl * (0.08 + 0.92 * u);
+      const theta = rng() * Math.PI * 2;
+      const cosP = 2 * rng() - 1;
+      const sinP = Math.sqrt(Math.max(0, 1 - cosP * cosP));
+      const lx = rad * sinP * Math.cos(theta);
+      const ly = rad * sinP * Math.sin(theta);
+      const lz = rad * cosP;
+
+      this.pos[idx3] = x + lx;
+      this.pos[idx3 + 1] = y + ly;
+      this.pos[idx3 + 2] = z + lz;
+
+      const rCyl = Math.hypot(lx, ly);
+      const vRot = 0.55 * vDisp * (rad / Math.max(1e-6, rCl));
+      this.vel[idx3] = vx + (rCyl > 1e-6 ? (-ly / rCyl) * vRot : 0) + (rng() - 0.5) * vDisp;
+      this.vel[idx3 + 1] = vy + (rCyl > 1e-6 ? (lx / rCyl) * vRot : 0) + (rng() - 0.5) * vDisp;
+      this.vel[idx3 + 2] = vz + (rng() - 0.5) * vDisp;
+
+      this.acc[idx3] = 0;
+      this.acc[idx3 + 1] = 0;
+      this.acc[idx3 + 2] = 0;
+      this.mass[idx] = starMass;
+      this.rho[idx] = this.refRho;
+      this.type[idx] = j === 0 ? 1 : j % 4 === 0 ? 2 : 0;
+      this.ignition[idx] = 0.95;
+      this.starburst[idx] = 0.75;
+      this.sizeFactor[idx] = j === 0 ? 2.1 : 1.15;
+    }
+
+    const leaderIdx = this.count;
+    this.count += k;
+    this.totalBaryonMass += totalNewMass;
+    this.regime.effectiveBodies = this.count;
+    this.regime.baryonMass = this.totalBaryonMass;
+    if (this.config.starCount <= prevCount) {
+      this.config.starCount = this.count;
+    } else {
+      const starsPerBody = this.config.starCount / prevCount;
+      this.config.starCount += Math.max(k, Math.round(starsPerBody * totalMassMultiplier));
+    }
+
+    // Track cluster leader + a few members in trails
+    const trackSlot =
+      this.trailTrackedCount < TRAIL_MAX_BODIES
+        ? this.trailTrackedCount++
+        : TRAIL_MAX_BODIES - 32 + (this.customTrailCursor++ % 32);
+    this.trailIndices[trackSlot] = leaderIdx;
+    this.trailBodySpawnTime[trackSlot] = this.timeValue;
+    this.recordTrailSample();
+    this.lastTrailSampleTime = this.timeValue;
+
+    this.computeTotalAcceleration();
+    this.massSummary = computeMassSummary(this.mass.subarray(0, this.count));
+    this.initialEnergy = this.computeEnergyTelemetry().totalEnergy;
+  }
+
+  /**
+   * Computes a curved 32-point test-particle trajectory arc for interactive `+ Add Star` drag feedback.
+   */
+  predictTrajectory(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    steps = 32
+  ): Float32Array {
+    const G = this.regime.G;
+    const isCentral = this.config.massDistribution === 'central-dominant';
+    const scratch = this.subAccScratch;
+    const totalMass = this.totalBaryonMass;
+
+    const evalAcc = (px: number, py: number, pz: number): [number, number, number] => {
+      if (this.regime.solverMode === 'direct') {
+        const eps2 = this.getDirectSofteningSq();
+        let ax = 0;
+        let ay = 0;
+        let az = 0;
+        for (let i = 0; i < this.count; i++) {
+          const i3 = i * 3;
+          const dx = this.pos[i3] - px;
+          const dy = this.pos[i3 + 1] - py;
+          const dz = this.pos[i3 + 2] - pz;
+          const r2 = dx * dx + dy * dy + dz * dz + eps2;
+          const invR3 = (G * this.mass[i]) / (r2 * Math.sqrt(r2));
+          ax += dx * invR3;
+          ay += dy * invR3;
+          az += dz * invR3;
+        }
+        return [ax, ay, az];
+      }
+      const pmBgMass = isCentral ? Math.max(1e-12, totalMass - this.mass[0]) : totalMass;
+      this.evalLocalPMForce(px, py, pz, scratch, pmBgMass, isCentral);
+      return [scratch[0], scratch[1], scratch[2]];
+    };
+
+    const stepDt = (this.regime.tDyn * 0.95) / Math.max(1, steps);
+    return integratePreviewArc([x, y, z], [vx, vy, vz], evalAcc, stepDt, steps);
+  }
+
+  private getDirectSofteningSq(): number {
+    const epsFrac =
+      this.regime.effectiveBodies <= 10
+        ? 0.002
+        : this.regime.kind === 'stellar'
+          ? 0.015
+          : 0.035;
+    const eps = epsFrac * this.regime.radiusPhys;
+    return eps * eps;
+  }
+
+  private computeDirectGravity(): void {
+    const n = this.count;
+    const pos = this.pos;
+    const mass = this.mass;
+    const acc = this.acc;
+    const rho = this.rho;
+    const gConst = this.regime.G;
+    const eps2 = this.getDirectSofteningSq();
+
+    acc.fill(0);
+    rho.fill(0);
+
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const xi = pos[i3];
+      const yi = pos[i3 + 1];
+      const zi = pos[i3 + 2];
+      const mi = mass[i];
+
+      for (let j = i + 1; j < n; j++) {
+        const j3 = j * 3;
+        const dx = pos[j3] - xi;
+        const dy = pos[j3 + 1] - yi;
+        const dz = pos[j3 + 2] - zi;
+
+        const r2 = dx * dx + dy * dy + dz * dz + eps2;
+        const invR3 = gConst / (r2 * Math.sqrt(r2));
+        const mj = mass[j];
+
+        const fxi = dx * invR3;
+        const fyi = dy * invR3;
+        const fzi = dz * invR3;
+
+        acc[i3] += mj * fxi;
+        acc[i3 + 1] += mj * fyi;
+        acc[i3 + 2] += mj * fzi;
+
+        acc[j3] -= mi * fxi;
+        acc[j3 + 1] -= mi * fyi;
+        acc[j3 + 2] -= mi * fzi;
+
+        const prox = 1 / r2;
+        rho[i] += mj * prox;
+        rho[j] += mi * prox;
+      }
+    }
+  }
+
+  private computeTotalAcceleration(): void {
+    const n = this.count;
+    const isCentralPM =
+      this.regime.solverMode === 'pm' &&
+      this.config.massDistribution === 'central-dominant';
+
+    if (this.regime.solverMode === 'direct') {
+      this.computeDirectGravity();
+    } else if (isCentralPM) {
+      // Exclude dominant central body 0 from grid blurring and apply exact symmetric pair gravity
+      const m0 = this.mass[0];
+      this.mass[0] = 0;
+      this.pm.computeAccelerations(
+        this.pos,
+        this.mass,
+        n,
+        this.acc,
+        this.rho,
+        Math.max(1e-12, this.totalBaryonMass - m0)
+      );
+      this.mass[0] = m0;
+
+      const G = this.regime.G;
+      const eps = 0.03 * this.regime.radiusPhys;
+      const eps2 = eps * eps;
+      const pos = this.pos;
+      const acc = this.acc;
+      const mass = this.mass;
+      const x0 = pos[0];
+      const y0 = pos[1];
+      const z0 = pos[2];
+
+      acc[0] = 0;
+      acc[1] = 0;
+      acc[2] = 0;
+
+      for (let i = 1; i < n; i++) {
+        const i3 = i * 3;
+        const dx = x0 - pos[i3];
+        const dy = y0 - pos[i3 + 1];
+        const dz = z0 - pos[i3 + 2];
+        const r2 = dx * dx + dy * dy + dz * dz + eps2;
+        const invR3 = G / (r2 * Math.sqrt(r2));
+        const mi = mass[i];
+
+        acc[i3] += m0 * dx * invR3;
+        acc[i3 + 1] += m0 * dy * invR3;
+        acc[i3 + 2] += m0 * dz * invR3;
+
+        acc[0] -= mi * dx * invR3;
+        acc[1] -= mi * dy * invR3;
+        acc[2] -= mi * dz * invR3;
+      }
+    } else {
+      this.pm.computeAccelerations(
+        this.pos,
+        this.mass,
+        n,
+        this.acc,
+        this.rho,
+        this.totalBaryonMass
+      );
+    }
+
+    if (this.shortRangeP3M && n > 1000 && n <= 25000) {
+      this.p3m.applyCorrection(
+        this.pos,
+        this.mass,
+        this.acc,
+        n,
+        this.regime.radiusPhys,
+        this.regime.G,
+        isCentralPM
+      );
+    }
+
+    const dmWeight = this.regime.dmWeight;
+    const coreWeight = this.regime.coreAnchorWeight;
+    if (dmWeight <= 0 && coreWeight <= 0) {
+      return;
+    }
+
+    const G = this.regime.G;
+    const R = this.regime.radiusPhys;
+    const gmDm = G * dmWeight * this.config.darkMatterRatio * this.totalBaryonMass;
+    const aDm = 0.72 * R;
+    const epsDm = 0.25 * (R / 32);
+
+    const gmCore = G * coreWeight * 0.025 * this.totalBaryonMass;
+    const epsCore = 1.2 * (R / 32);
+    const epsCore2 = epsCore * epsCore;
+
+    const pos = this.pos;
+    const acc = this.acc;
+
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const x = pos[i3];
+      const y = pos[i3 + 1];
+      const z = pos[i3 + 2];
+
+      const r2 = x * x + y * y + z * z;
+      let factor = 0;
+
+      if (gmDm > 0) {
+        const r = Math.sqrt(r2 + epsDm * epsDm);
+        const denomDm = r + aDm;
+        factor += -gmDm / (denomDm * denomDm * r);
+      }
+
+      if (gmCore > 0) {
+        const rCore2 = r2 + epsCore2;
+        factor += -gmCore / (rCore2 * Math.sqrt(rCore2));
+      }
+
+      acc[i3] += x * factor;
+      acc[i3 + 1] += y * factor;
+      acc[i3 + 2] += z * factor;
+    }
+  }
+
+  setTrailDurationFrac(frac: number): void {
+    this.trailDurationFrac = clamp(frac, 0.0002, 1.0);
+    this.trailDurationPhys =
+      this.trailDurationFrac * this.regime.maxTrailDuration;
+    const targetRingLen = computeTrailRingLen(
+      this.trailTrackedCount,
+      this.trailDurationFrac
+    );
+    if (targetRingLen !== this.trailRingLen) {
+      this.compactTrailRingLen(targetRingLen, this.trailTrackedCount);
+    }
+  }
+
+  private ensureTrailStorage(tracked: number, ringLen: number): void {
+    const neededPosFloats = tracked * ringLen * 3;
+    if (neededPosFloats > this.trailPos.length) {
+      const nextPos = new Float32Array(neededPosFloats);
+      nextPos.set(this.trailPos);
+      this.trailPos = nextPos;
+    }
+    if (ringLen > this.trailTimes.length) {
+      const nextTimes = new Float64Array(ringLen);
+      nextTimes.set(this.trailTimes);
+      this.trailTimes = nextTimes;
+
+      const nextBonus = new Uint8Array(ringLen);
+      nextBonus.set(this.trailIsBonus);
+      this.trailIsBonus = nextBonus;
+
+      const nextSel = new Float32Array(ringLen * 3);
+      nextSel.set(this.selectedTrailPos);
+      this.selectedTrailPos = nextSel;
+    }
+  }
+
+  private compactTrailRingLen(newRingLen: number, existingTracked: number): void {
+    const oldRingLen = this.trailRingLen;
+    const keepSamples = Math.min(this.trailSamples, newRingLen);
+    const oldestSlot =
+      (this.trailHead - keepSamples + oldRingLen) % oldRingLen;
+
+    const trackedSlots = Math.max(existingTracked, this.trailTrackedCount);
+    this.ensureTrailStorage(trackedSlots, newRingLen);
+
+    const nextTimes = new Float64Array(keepSamples);
+    const nextBonus = new Uint8Array(keepSamples);
+    const nextSel = new Float32Array(keepSamples * 3);
+    const scratchBody = new Float32Array(keepSamples * 3);
+    let nextBonusCount = 0;
+
+    for (let s = 0; s < keepSamples; s++) {
+      const idx = (oldestSlot + s) % oldRingLen;
+      nextTimes[s] = this.trailTimes[idx];
+      const bFlag = this.trailIsBonus[idx];
+      nextBonus[s] = bFlag;
+      nextBonusCount += bFlag;
+      nextSel[s * 3] = this.selectedTrailPos[idx * 3];
+      nextSel[s * 3 + 1] = this.selectedTrailPos[idx * 3 + 1];
+      nextSel[s * 3 + 2] = this.selectedTrailPos[idx * 3 + 2];
+    }
+
+    if (newRingLen > oldRingLen) {
+      for (let b = existingTracked - 1; b >= 0; b--) {
+        const oldBase = b * oldRingLen * 3;
+        for (let s = 0; s < keepSamples; s++) {
+          const src = oldBase + ((oldestSlot + s) % oldRingLen) * 3;
+          scratchBody[s * 3] = this.trailPos[src];
+          scratchBody[s * 3 + 1] = this.trailPos[src + 1];
+          scratchBody[s * 3 + 2] = this.trailPos[src + 2];
+        }
+        this.trailPos.set(scratchBody, b * newRingLen * 3);
+      }
+    } else {
+      for (let b = 0; b < existingTracked; b++) {
+        const oldBase = b * oldRingLen * 3;
+        for (let s = 0; s < keepSamples; s++) {
+          const src = oldBase + ((oldestSlot + s) % oldRingLen) * 3;
+          scratchBody[s * 3] = this.trailPos[src];
+          scratchBody[s * 3 + 1] = this.trailPos[src + 1];
+          scratchBody[s * 3 + 2] = this.trailPos[src + 2];
+        }
+        this.trailPos.set(scratchBody, b * newRingLen * 3);
+      }
+    }
+
+    this.trailTimes.set(nextTimes, 0);
+    this.trailIsBonus.set(nextBonus, 0);
+    this.selectedTrailPos.set(nextSel, 0);
+    this.trailRingLen = newRingLen;
+    this.trailSamples = keepSamples;
+    this.trailHead = keepSamples % newRingLen;
+    this.bonusSamplesInRing = nextBonusCount;
+  }
+
+  private recordTrailSample(isBonus = false): void {
+    const tracked = this.trailTrackedCount;
+    const ringLen = this.trailRingLen;
+    const head = this.trailHead;
+
+    if (this.trailSamples === ringLen) {
+      this.bonusSamplesInRing -= this.trailIsBonus[head];
+    }
+
+    for (let b = 0; b < tracked; b++) {
+      const i3 = this.trailIndices[b] * 3;
+      const dst = (b * ringLen + head) * 3;
+      this.trailPos[dst] = this.pos[i3];
+      this.trailPos[dst + 1] = this.pos[i3 + 1];
+      this.trailPos[dst + 2] = this.pos[i3 + 2];
+    }
+    if (
+      this.selectedBodyIdx !== null &&
+      this.selectedBodyIdx >= 0 &&
+      this.selectedBodyIdx < this.count
+    ) {
+      const s3 = this.selectedBodyIdx * 3;
+      const d3 = head * 3;
+      this.selectedTrailPos[d3] = this.pos[s3];
+      this.selectedTrailPos[d3 + 1] = this.pos[s3 + 1];
+      this.selectedTrailPos[d3 + 2] = this.pos[s3 + 2];
+    }
+    this.trailTimes[head] = this.timeValue;
+    const bonusFlag = isBonus ? 1 : 0;
+    this.trailIsBonus[head] = bonusFlag;
+    this.bonusSamplesInRing += bonusFlag;
+
+    this.trailHead = (head + 1) % ringLen;
+    if (this.trailSamples < ringLen) {
+      this.trailSamples++;
+    }
+  }
+
+  private maybeRecordTrailSample(stepTurn: number, activeTrailDur: number): void {
+    const ringLen = this.trailRingLen;
+    const elapsed = this.timeValue - this.lastTrailSampleTime;
+    this.trackedTurnAccum += stepTurn;
+
+    const normalInterval =
+      activeTrailDur > 0 ? activeTrailDur / (ringLen * 0.85) : 0;
+    const normalDue = this.trailSamples === 0 || elapsed >= normalInterval;
+    const bonusCap = Math.floor(ringLen * 0.15);
+    const curveDue =
+      !normalDue &&
+      this.adaptiveTimestep &&
+      this.trackedTurnAccum >= 0.06 &&
+      elapsed >= normalInterval * 0.25 &&
+      this.bonusSamplesInRing < bonusCap;
+
+    if (normalDue || curveDue) {
+      this.recordTrailSample(curveDue);
+      this.lastTrailSampleTime = this.timeValue;
+      this.trackedTurnAccum = 0;
+    }
+  }
+
+  /**
+   * Selects a star index as the co-moving center reference frame (or clears with null).
+   * Copies existing trail history if the star is already tracked so relative orbits appear immediately.
+   */
+  selectBody(idx: number | null): void {
+    if (idx === null || idx < 0 || idx >= this.count) {
+      this.selectedBodyIdx = null;
+      this.selectedFollowSince = -1e9;
+      return;
+    }
+
+    this.selectedBodyIdx = idx;
+
+    let trackedSlot = -1;
+    for (let b = 0; b < this.trailTrackedCount; b++) {
+      if (this.trailIndices[b] === idx) {
+        trackedSlot = b;
+        break;
+      }
+    }
+
+    if (trackedSlot !== -1) {
+      const base = trackedSlot * this.trailRingLen * 3;
+      this.selectedTrailPos.set(
+        this.trailPos.subarray(base, base + this.trailRingLen * 3),
+        0
+      );
+      this.selectedFollowSince = this.trailBodySpawnTime[trackedSlot];
+    } else {
+      this.selectedFollowSince = this.timeValue;
+      this.recordTrailSample();
+      this.lastTrailSampleTime = this.timeValue;
+      this.trackedTurnAccum = 0;
+    }
+  }
+
+  /**
+   * Returns live position, velocity, speed, and mass for the currently selected body.
+   */
+  getSelectedBodyInfo(): SelectedBodyInfo | null {
+    const idx = this.selectedBodyIdx;
+    if (idx === null || idx < 0 || idx >= this.count) {
+      return null;
+    }
+    const i3 = idx * 3;
+    const x = this.pos[i3];
+    const y = this.pos[i3 + 1];
+    const z = this.pos[i3 + 2];
+    const vx = this.vel[i3];
+    const vy = this.vel[i3 + 1];
+    const vz = this.vel[i3 + 2];
+    return {
+      index: idx,
+      mass: this.mass[idx],
+      speedKmS: Math.hypot(vx, vy, vz) * this.regime.velToKmS,
+      distFromOrigin: Math.hypot(x, y, z),
+      worldPos: [x, y, z],
+      worldVel: [vx, vy, vz],
+    };
+  }
+
+  /**
+   * Finds the star closest in screen space to (clientX, clientY) within hitRadiusPx.
+   */
+  pickBodyAtScreen(
+    clientX: number,
+    clientY: number,
+    rect: Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>,
+    viewProj: Float32Array,
+    hitRadiusPx = 22
+  ): number | null {
+    const w = Math.max(1, rect.width);
+    const h = Math.max(1, rect.height);
+    const clickX = clientX - rect.left;
+    const clickY = clientY - rect.top;
+
+    let bestIdx = -1;
+    let bestScore = Infinity;
+
+    const pos = this.pos;
+    const size = this.sizeFactor;
+    const n = this.count;
+
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const x = pos[i3];
+      const y = pos[i3 + 1];
+      const z = pos[i3 + 2];
+
+      const xClip =
+        viewProj[0] * x + viewProj[4] * y + viewProj[8] * z + viewProj[12];
+      const yClip =
+        viewProj[1] * x + viewProj[5] * y + viewProj[9] * z + viewProj[13];
+      const wClip =
+        viewProj[3] * x + viewProj[7] * y + viewProj[11] * z + viewProj[15];
+
+      if (wClip <= 1e-5) continue;
+
+      const sx = ((xClip / wClip) * 0.5 + 0.5) * w;
+      const sy = (0.5 - (yClip / wClip) * 0.5) * h;
+      const distPx = Math.hypot(sx - clickX, sy - clickY);
+      if (distPx > hitRadiusPx) continue;
+
+      const score = distPx - Math.min(2.5, Math.max(0, size[i] - 1) * 1.2);
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    return bestIdx >= 0 ? bestIdx : null;
+  }
+
+  private computeTurningParam(
+    vx: number,
+    vy: number,
+    vz: number,
+    ax: number,
+    ay: number,
+    az: number,
+    dt: number,
+    vFloorSq: number
+  ): number {
+    const v2 = vx * vx + vy * vy + vz * vz;
+    const v2Floor = v2 + vFloorSq;
+    const cx = vy * az - vz * ay;
+    const cy = vz * ax - vx * az;
+    const cz = vx * ay - vy * ax;
+    const crossMag = Math.sqrt(cx * cx + cy * cy + cz * cz);
+    const aMag = Math.sqrt(ax * ax + ay * ay + az * az);
+    const turnRate = Math.max(
+      crossMag / v2Floor,
+      (0.35 * aMag) / Math.sqrt(v2Floor)
+    );
+    return turnRate * dt;
+  }
+
+  private evalLocalPMForce(
+    x: number,
+    y: number,
+    z: number,
+    outAcc: Float32Array,
+    pmBgMass: number,
+    isCentral: boolean
+  ): number {
+    const rho = this.pm.sampleForceAt(x, y, z, outAcc, pmBgMass);
+    const G = this.regime.G;
+    const R = this.regime.radiusPhys;
+
+    if (isCentral) {
+      const dx = this.pos[0] - x;
+      const dy = this.pos[1] - y;
+      const dz = this.pos[2] - z;
+      const eps = 0.03 * R;
+      const r2 = dx * dx + dy * dy + dz * dz + eps * eps;
+      const invR3 = (G * this.mass[0]) / (r2 * Math.sqrt(r2));
+      outAcc[0] += dx * invR3;
+      outAcc[1] += dy * invR3;
+      outAcc[2] += dz * invR3;
+    }
+
+    const dmWeight = this.regime.dmWeight;
+    const coreWeight = this.regime.coreAnchorWeight;
+    if (dmWeight > 0 || coreWeight > 0) {
+      const r2 = x * x + y * y + z * z;
+      let factor = 0;
+      if (dmWeight > 0) {
+        const gmDm = G * dmWeight * this.config.darkMatterRatio * this.totalBaryonMass;
+        const aDm = 0.72 * R;
+        const epsDm = 0.25 * (R / 32);
+        const r = Math.sqrt(r2 + epsDm * epsDm);
+        const denom = r + aDm;
+        factor += -gmDm / (denom * denom * r);
+      }
+      if (coreWeight > 0) {
+        const gmCore = G * coreWeight * 0.025 * this.totalBaryonMass;
+        const epsCore = 1.2 * (R / 32);
+        const rCore2 = r2 + epsCore * epsCore;
+        factor += -gmCore / (rCore2 * Math.sqrt(rCore2));
+      }
+      outAcc[0] += x * factor;
+      outAcc[1] += y * factor;
+      outAcc[2] += z * factor;
+    }
+
+    return rho;
+  }
+
+  private applyCoolingAndStarburst(dtPhys: number): void {
+    const n = this.count;
+    const coolingActive =
+      this.regime.coolingWeight > 0 && this.config.gasCooling > 0.001;
+    if (!coolingActive && this.regime.kind === 'stellar') return;
+
+    const pos = this.pos;
+    const vel = this.vel;
+    const invRefRho = 1 / Math.max(1e-12, this.refRho);
+    const rhoArr = this.rho;
+    const typeArr = this.type;
+    const ignArr = this.ignition;
+    const burstArr = this.starburst;
+
+    const timescaleRatio = 115 / Math.max(1e-6, this.regime.tDyn);
+    const burstDecay = Math.exp(-(dtPhys * timescaleRatio) / 42);
+    const isCentral = this.config.massDistribution === 'central-dominant';
+    const gasCooling = this.config.gasCooling * this.regime.coolingWeight;
+    const coreRad2 = (1.2 * (this.regime.radiusPhys / 32)) ** 2;
+
+    for (let i = 0; i < n; i++) {
+      if (isCentral && i === 0) continue;
+
+      const pType = typeArr[i];
+      const rhoNorm = rhoArr[i] * invRefRho;
+      const rhoFactor = clamp(rhoNorm, 0.2, 3.0);
+
+      if (coolingActive && pType < 2) {
+        const i3 = i * 3;
+        const x = pos[i3];
+        const y = pos[i3 + 1];
+        const z = pos[i3 + 2];
+
+        const typeCoolMult = pType === 0 ? 1.0 : 0.12;
+        const cool =
+          gasCooling * 0.0085 * rhoFactor * typeCoolMult * timescaleRatio;
+
+        vel[i3 + 2] *= Math.exp(-cool * 1.9 * dtPhys);
+
+        const rCyl2 = x * x + y * y;
+        if (rCyl2 > 0.04 * (this.regime.radiusPhys / 32) ** 2) {
+          const invRCyl2 = 1 / rCyl2;
+          const vx = vel[i3];
+          const vy = vel[i3 + 1];
+          const vRadDotR = x * vx + y * vy;
+          const dampR = 1 - Math.exp(-cool * 0.75 * dtPhys);
+          vel[i3] = vx - x * vRadDotR * invRCyl2 * dampR;
+          vel[i3 + 1] = vy - y * vRadDotR * invRCyl2 * dampR;
+        }
+
+        const r3d2 = rCyl2 + z * z;
+        if (r3d2 < coreRad2) {
+          const dampCore = Math.exp(-0.015 * timescaleRatio * dtPhys);
+          vel[i3] *= dampCore;
+          vel[i3 + 1] *= dampCore;
+          vel[i3 + 2] *= dampCore;
+        }
+      }
+
+      if (this.regime.kind === 'galaxy' || this.regime.kind === 'dwarf') {
+        if (pType === 0) {
+          const densityTrigger = clamp((rhoNorm - 1.15) * 0.32, 0, 1);
+          const targetBurst =
+            densityTrigger * (0.4 + 0.6 * this.config.gasCooling);
+          burstArr[i] = Math.max(burstArr[i] * burstDecay, targetBurst);
+
+          const ignRate =
+            (0.00055 + 0.0042 * densityTrigger) * timescaleRatio * dtPhys;
+          ignArr[i] = Math.min(1, ignArr[i] + ignRate);
+        } else {
+          burstArr[i] *= burstDecay;
+        }
+      }
+    }
+  }
+
+  /**
+   * Advances simulation by dtPhys (in regime.timeUnit) using Velocity-Verlet
+   * with direction-change adaptive substepping (direct & local PM sub-cycling)
+   * plus regime-scaled radiative cooling & star formation.
+   */
+  step(dtPhys: number, trailDurationOverride?: number): void {
+    const activeTrailDur = trailDurationOverride ?? this.trailDurationPhys;
+    const n = this.count;
+    const pos = this.pos;
+    const vel = this.vel;
+    const acc = this.acc;
+    const vFloor = 0.08 * (this.regime.radiusPhys / Math.max(1e-6, this.regime.tDyn));
+    const vFloorSq = vFloor * vFloor;
+
+    if (this.regime.solverMode === 'direct') {
+      let maxKappa = 0;
+      if (this.adaptiveTimestep) {
+        for (let i = 0; i < n; i++) {
+          const i3 = i * 3;
+          const k = this.computeTurningParam(
+            vel[i3],
+            vel[i3 + 1],
+            vel[i3 + 2],
+            acc[i3],
+            acc[i3 + 1],
+            acc[i3 + 2],
+            dtPhys,
+            vFloorSq
+          );
+          if (k > maxKappa) maxKappa = k;
+        }
+      }
+
+      const maxSub = n <= 64 ? 16 : 6;
+      const subdivisions = this.adaptiveTimestep
+        ? clamp(Math.ceil(maxKappa / 0.08), 1, maxSub)
+        : 1;
+      this.lastAdaptiveFactor = subdivisions;
+      const subDt = dtPhys / subdivisions;
+      const halfSubDt = 0.5 * subDt;
+
+      for (let s = 0; s < subdivisions; s++) {
+        for (let i = 0; i < n * 3; i++) {
+          vel[i] += halfSubDt * acc[i];
+        }
+        for (let i = 0; i < n * 3; i++) {
+          pos[i] += subDt * vel[i];
+        }
+        this.computeTotalAcceleration();
+        for (let i = 0; i < n * 3; i++) {
+          vel[i] += halfSubDt * acc[i];
+        }
+
+        this.applyCoolingAndStarburst(subDt);
+        this.timeValue += subDt;
+        this.stepCounter++;
+
+        let stepTurn = 0;
+        for (let i = 0; i < this.trailTrackedCount; i++) {
+          const b3 = this.trailIndices[i] * 3;
+          const k = this.computeTurningParam(
+            vel[b3],
+            vel[b3 + 1],
+            vel[b3 + 2],
+            acc[b3],
+            acc[b3 + 1],
+            acc[b3 + 2],
+            subDt,
+            vFloorSq
+          );
+          if (k > stepTurn) stepTurn = k;
+        }
+        this.maybeRecordTrailSample(stepTurn, activeTrailDur);
+      }
+      if (this.mergersEnabled && this.count > 1 && this.count <= 128) {
+        this.resolveMergers();
+      }
+      return;
+    }
+
+    // PM Mode: single 3D FFT step + local per-particle sub-cycling for fast-curving bodies
+    const halfDt = 0.5 * dtPhys;
+    for (let i = 0; i < n * 3; i++) {
+      vel[i] += halfDt * acc[i];
+    }
+    for (let i = 0; i < n * 3; i++) {
+      pos[i] += dtPhys * vel[i];
+    }
+    this.computeTotalAcceleration();
+    for (let i = 0; i < n * 3; i++) {
+      vel[i] += halfDt * acc[i];
+    }
+
+    let maxSub = 1;
+    let maxKappaTracked = 0;
+    if (this.adaptiveTimestep) {
+      const isCentral = this.config.massDistribution === 'central-dominant';
+      const pmBgMass = isCentral
+        ? Math.max(1e-12, this.totalBaryonMass - this.mass[0])
+        : this.totalBaryonMass;
+      const subAcc = this.subAccScratch;
+
+      for (let i = 0; i < n; i++) {
+        if (isCentral && i === 0) continue;
+        const i3 = i * 3;
+        const vx1 = vel[i3];
+        const vy1 = vel[i3 + 1];
+        const vz1 = vel[i3 + 2];
+        const ax1 = acc[i3];
+        const ay1 = acc[i3 + 1];
+        const az1 = acc[i3 + 2];
+
+        const kappa = this.computeTurningParam(
+          vx1,
+          vy1,
+          vz1,
+          ax1,
+          ay1,
+          az1,
+          dtPhys,
+          vFloorSq
+        );
+        if (kappa > maxKappaTracked && i < this.trailTrackedCount) {
+          maxKappaTracked = kappa;
+        }
+
+        if (kappa > 0.12) {
+          const k = clamp(Math.ceil(kappa / 0.12), 2, 8);
+          if (k > maxSub) maxSub = k;
+
+          // Roll back single particle to exact start-of-step (p0, v0)
+          const vxHalf = vx1 - halfDt * ax1;
+          const vyHalf = vy1 - halfDt * ay1;
+          const vzHalf = vz1 - halfDt * az1;
+
+          let px = pos[i3] - dtPhys * vxHalf;
+          let py = pos[i3 + 1] - dtPhys * vyHalf;
+          let pz = pos[i3 + 2] - dtPhys * vzHalf;
+
+          let rhoLocal = this.evalLocalPMForce(
+            px,
+            py,
+            pz,
+            subAcc,
+            pmBgMass,
+            isCentral
+          );
+          let vx = vxHalf - halfDt * subAcc[0];
+          let vy = vyHalf - halfDt * subAcc[1];
+          let vz = vzHalf - halfDt * subAcc[2];
+
+          const subDt = dtPhys / k;
+          const halfSub = 0.5 * subDt;
+
+          for (let s = 0; s < k; s++) {
+            vx += halfSub * subAcc[0];
+            vy += halfSub * subAcc[1];
+            vz += halfSub * subAcc[2];
+            px += subDt * vx;
+            py += subDt * vy;
+            pz += subDt * vz;
+            rhoLocal = this.evalLocalPMForce(
+              px,
+              py,
+              pz,
+              subAcc,
+              pmBgMass,
+              isCentral
+            );
+            vx += halfSub * subAcc[0];
+            vy += halfSub * subAcc[1];
+            vz += halfSub * subAcc[2];
+          }
+
+          pos[i3] = px;
+          pos[i3 + 1] = py;
+          pos[i3 + 2] = pz;
+          vel[i3] = vx;
+          vel[i3 + 1] = vy;
+          vel[i3 + 2] = vz;
+          acc[i3] = subAcc[0];
+          acc[i3 + 1] = subAcc[1];
+          acc[i3 + 2] = subAcc[2];
+          this.rho[i] = rhoLocal;
+        }
+      }
+    }
+    this.lastAdaptiveFactor = maxSub;
+
+    this.applyCoolingAndStarburst(dtPhys);
+    this.timeValue += dtPhys;
+    this.stepCounter++;
+    this.maybeRecordTrailSample(maxKappaTracked, activeTrailDur);
+    if (this.mergersEnabled && this.count > 1 && this.count <= 128) {
+      this.resolveMergers();
+    }
+  }
+
+  /**
+   * Combines stars & black holes within `mergeRadiusKpc` (converted to `regime.lengthUnit`)
+   * conserving mass, linear momentum, center of mass, and Black Hole identity.
+   */
+  resolveMergers(): number {
+    if (this.count < 2) return 0;
+    const prevCount = this.count;
+    const rMerge = Math.max(
+      1e-9,
+      mergeRadiusToPhys(this.mergeRadiusKpc, this.regime.lengthUnit)
+    );
+    const res = this.mergerSolver.resolve(
+      this.pos,
+      this.vel,
+      this.acc,
+      this.mass,
+      this.rho,
+      this.type,
+      this.ignition,
+      this.starburst,
+      this.sizeFactor,
+      prevCount,
+      this.regime.radiusPhys,
+      rMerge,
+      this.totalBaryonMass
+    );
+    if (!res) return 0;
+
+    this.count = res.newCount;
+    this.mergedCount += res.mergedPairs;
+    for (let f = 0; f < res.flashes.length; f++) {
+      if (this.pendingFlashes.length < 128) {
+        this.pendingFlashes.push(res.flashes[f]);
+      }
+    }
+    this.regime.effectiveBodies = this.count;
+    if (this.config.starCount === prevCount) {
+      this.config.starCount = this.count;
+    }
+
+    // Remap and deduplicate tracked trail slots cleanly without leaving stale duplicate lines
+    const seenTracked = new Set<number>();
+    const ringLen = this.trailRingLen;
+    let writeSlot = 0;
+    for (let b = 0; b < this.trailTrackedCount; b++) {
+      const mapped = res.oldToNew[this.trailIndices[b]];
+      if (mapped < 0 || mapped >= this.count || seenTracked.has(mapped)) {
+        continue;
+      }
+      seenTracked.add(mapped);
+      this.trailIndices[writeSlot] = mapped;
+      this.trailBodySpawnTime[writeSlot] = this.trailBodySpawnTime[b];
+      if (writeSlot !== b) {
+        const srcOff = b * ringLen * 3;
+        const dstOff = writeSlot * ringLen * 3;
+        this.trailPos.copyWithin(dstOff, srcOff, srcOff + ringLen * 3);
+      }
+      writeSlot++;
+    }
+    this.trailTrackedCount = writeSlot;
+
+    if (this.selectedBodyIdx !== null) {
+      const mappedSel = res.oldToNew[this.selectedBodyIdx];
+      this.selectedBodyIdx =
+        mappedSel >= 0 && mappedSel < this.count ? mappedSel : null;
+    }
+
+    if (this.count <= 512) {
+      this.computeTotalAcceleration();
+    }
+    if (this.count <= 2000) {
+      this.massSummary = computeMassSummary(this.mass.subarray(0, this.count));
+    } else if (++this.mergerStatsTick % 12 === 1) {
+      const sampleCount = Math.min(1024, this.count);
+      const stride = this.count / sampleCount;
+      for (let s = 0; s < sampleCount; s++) {
+        this.massSampleScratch[s] = this.mass[Math.min(this.count - 1, (s * stride) | 0)];
+      }
+      this.massSummary = computeMassSummary(
+        this.massSampleScratch.subarray(0, sampleCount)
+      );
+    }
+    return res.mergedPairs;
+  }
+
+  consumeMergerFlashes(): MergerFlashEvent[] {
+    if (this.pendingFlashes.length === 0) return [];
+    const out = this.pendingFlashes;
+    this.pendingFlashes = [];
+    return out;
+  }
+
+  getTotalEnergy(): number {
+    return this.computeEnergyTelemetry().totalEnergy;
+  }
+
+  private computeEnergyTelemetry(): {
+    ke: number;
+    pe: number;
+    totalEnergy: number;
+    virialRatio: number;
+    energyDriftPct: number;
+  } {
+    const n = this.count;
+    const pos = this.pos;
+    const vel = this.vel;
+    const mass = this.mass;
+    const G = this.regime.G;
+    const R = this.regime.radiusPhys;
+    const eps2 = this.getDirectSofteningSq();
+
+    let ke = 0;
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const vx = vel[i3];
+      const vy = vel[i3 + 1];
+      const vz = vel[i3 + 2];
+      ke += 0.5 * mass[i] * (vx * vx + vy * vy + vz * vz);
+    }
+
+    let pe = 0;
+    if (n <= 1000) {
+      for (let i = 0; i < n; i++) {
+        const i3 = i * 3;
+        const xi = pos[i3];
+        const yi = pos[i3 + 1];
+        const zi = pos[i3 + 2];
+        const mi = mass[i];
+        for (let j = i + 1; j < n; j++) {
+          const j3 = j * 3;
+          const dx = pos[j3] - xi;
+          const dy = pos[j3 + 1] - yi;
+          const dz = pos[j3 + 2] - zi;
+          const r = Math.sqrt(dx * dx + dy * dy + dz * dz + eps2);
+          pe -= (G * mi * mass[j]) / r;
+        }
+      }
+    } else {
+      // Stratified pairwise PE sample + exact analytical dark matter / core halo potential
+      const targetSample = 180;
+      const stride = Math.max(1, Math.floor(n / targetSample));
+      const sIdx: number[] = [];
+      let sMass = 0;
+      for (let i = 0; i < n; i += stride) {
+        sIdx.push(i);
+        sMass += mass[i];
+      }
+      let peSample = 0;
+      const mCount = sIdx.length;
+      const pmSoft = 0.05 * R;
+      const pmSoft2 = pmSoft * pmSoft;
+      for (let a = 0; a < mCount; a++) {
+        const i = sIdx[a];
+        const i3 = i * 3;
+        const xi = pos[i3];
+        const yi = pos[i3 + 1];
+        const zi = pos[i3 + 2];
+        const mi = mass[i];
+        for (let b = a + 1; b < mCount; b++) {
+          const j = sIdx[b];
+          const j3 = j * 3;
+          const dx = pos[j3] - xi;
+          const dy = pos[j3 + 1] - yi;
+          const dz = pos[j3 + 2] - zi;
+          const r = Math.sqrt(dx * dx + dy * dy + dz * dz + pmSoft2);
+          peSample -= (G * mi * mass[j]) / r;
+        }
+      }
+      const pairScale =
+        sMass > 0 && mCount > 1
+          ? (this.totalBaryonMass / sMass) * (this.totalBaryonMass / sMass)
+          : 1;
+      pe = peSample * pairScale;
+    }
+
+    const dmWeight = this.regime.dmWeight;
+    const coreWeight = this.regime.coreAnchorWeight;
+    if (dmWeight > 0 || coreWeight > 0) {
+      const gmDm = G * dmWeight * this.config.darkMatterRatio * this.totalBaryonMass;
+      const aDm = 0.72 * R;
+      const epsDm = 0.25 * (R / 32);
+      const gmCore = G * coreWeight * 0.025 * this.totalBaryonMass;
+      const epsCore = 1.2 * (R / 32);
+      const extStride = Math.max(1, Math.floor(n / 1024));
+      let extSum = 0;
+      let extMass = 0;
+      for (let i = 0; i < n; i += extStride) {
+        const i3 = i * 3;
+        const r2 = pos[i3] * pos[i3] + pos[i3 + 1] * pos[i3 + 1] + pos[i3 + 2] * pos[i3 + 2];
+        let phi = 0;
+        if (gmDm > 0) {
+          phi -= gmDm / (Math.sqrt(r2 + epsDm * epsDm) + aDm);
+        }
+        if (gmCore > 0) {
+          phi -= gmCore / Math.sqrt(r2 + epsCore * epsCore);
+        }
+        extSum += mass[i] * phi;
+        extMass += mass[i];
+      }
+      if (extMass > 0) {
+        pe += extSum * (this.totalBaryonMass / extMass);
+      }
+    }
+
+    const totalEnergy = ke + pe;
+    const absPe = Math.abs(pe);
+    const virialRatio = absPe > 1e-18 ? (2 * ke) / absPe : 1;
+    const energyDriftPct =
+      Math.abs(this.initialEnergy) > 1e-18
+        ? ((totalEnergy - this.initialEnergy) / Math.abs(this.initialEnergy)) * 100
+        : 0;
+    return { ke, pe, totalEnergy, virialRatio, energyDriftPct };
+  }
+
+  packTrailBuffer(
+    out: Float32Array,
+    trailDurationPhys: number,
+    enabled: boolean
+  ): number {
+    if (!enabled || trailDurationPhys <= 0 || this.trailSamples === 0) {
+      return 0;
+    }
+
+    const tracked = this.trailTrackedCount;
+    const samples = this.trailSamples;
+    const ringLen = this.trailRingLen;
+    const oldestSlot =
+      (this.trailHead - samples + ringLen) % ringLen;
+    const newestSlot = (this.trailHead - 1 + ringLen) % ringLen;
+    const baseAlpha = this.count <= 64 ? 0.72 : 0.24;
+    const isStellar = this.regime.kind === 'stellar';
+    const invDur = 1 / Math.max(1e-9, trailDurationPhys);
+    const now = this.timeValue;
+    const hasSelected =
+      this.selectedBodyIdx !== null &&
+      this.selectedBodyIdx >= 0 &&
+      this.selectedBodyIdx < this.count;
+    const sIdx = hasSelected ? (this.selectedBodyIdx as number) : -1;
+    const s3 = hasSelected ? sIdx * 3 : 0;
+    const sxNow = hasSelected ? this.pos[s3] : 0;
+    const syNow = hasSelected ? this.pos[s3 + 1] : 0;
+    const szNow = hasSelected ? this.pos[s3 + 2] : 0;
+    const corotate = hasSelected && this.corotatingFrame;
+    const thetaNow =
+      corotate && Math.hypot(sxNow, syNow) > 1e-5
+        ? Math.atan2(syNow, sxNow)
+        : 0;
+
+    // Skip expired leading segments once via binary search on monotonic timestamps
+    const cutoffTime = now - trailDurationPhys;
+    let lo = 0;
+    let hi = Math.max(0, samples - 1);
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const idx1 = (oldestSlot + mid + 1) % ringLen;
+      if (this.trailTimes[idx1] <= cutoffTime) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    const startS = lo;
+
+    // Build shared polyline index list capped at MAX_RENDER_TRAIL_SEGMENTS for smooth 120 FPS WebGL2 rendering
+    // while storing all up to 327,680 high-res points in the underlying trail ring buffer.
+    const activeSegCount = Math.max(0, samples - 1 - startS);
+    const drawnBodies = hasSelected ? Math.max(1, tracked - 1) : tracked;
+    const maxSegsPerBody = Math.max(
+      2,
+      Math.floor(MAX_RENDER_TRAIL_SEGMENTS / Math.max(1, drawnBodies))
+    );
+    const useDecimation = activeSegCount > maxSegsPerBody;
+    let emitList: number[] | null = null;
+    if (useDecimation) {
+      emitList = [];
+      const tailExact = Math.min(
+        activeSegCount,
+        Math.floor(maxSegsPerBody * 0.25)
+      );
+      const exactStartS = samples - 1 - tailExact;
+      const budgetOlder = Math.max(1, maxSegsPerBody - tailExact);
+      const spanOlder = Math.max(1, exactStartS - startS);
+      const stepStride = Math.max(1, Math.ceil(spanOlder / budgetOlder));
+
+      let lastKept = -1;
+      for (let s = startS; s < exactStartS; s++) {
+        const idx = (oldestSlot + s) % ringLen;
+        const remainBudget = maxSegsPerBody - emitList.length - tailExact;
+        const mustKeep =
+          s === startS ||
+          s - lastKept >= stepStride ||
+          (this.trailIsBonus[idx] === 1 && remainBudget > Math.ceil((exactStartS - s) / stepStride));
+        if (mustKeep && emitList.length < maxSegsPerBody - tailExact) {
+          emitList.push(s);
+          lastKept = s;
+        }
+      }
+      for (let s = exactStartS; s < samples; s++) {
+        emitList.push(s);
+      }
+    }
+
+    const emitEnd = emitList ? emitList.length - 1 : samples - 1;
+    let vCount = 0;
+
+    for (let b = 0; b < tracked; b++) {
+      const bodyIdx = this.trailIndices[b];
+      if (hasSelected && bodyIdx === sIdx) {
+        continue;
+      }
+      let r: number;
+      let g: number;
+      let bl: number;
+      if (isStellar) {
+        const pal = STELLAR_PALETTE[bodyIdx % STELLAR_PALETTE.length];
+        r = pal[0];
+        g = pal[1];
+        bl = pal[2];
+      } else {
+        const pType = this.type[bodyIdx];
+        if (pType === 1) {
+          r = 1.15;
+          g = 0.85;
+          bl = 0.45;
+        } else if (pType === 2) {
+          r = 0.62;
+          g = 0.68;
+          bl = 0.96;
+        } else {
+          r = 0.48;
+          g = 0.84;
+          bl = 1.24;
+        }
+      }
+
+      const bodyBase = b * ringLen * 3;
+      const spawnTime = hasSelected
+        ? Math.max(this.trailBodySpawnTime[b], this.selectedFollowSince)
+        : this.trailBodySpawnTime[b];
+
+      for (let k = emitList ? 0 : startS; k < emitEnd; k++) {
+        const s0 = emitList ? emitList[k] : k;
+        const s1 = emitList ? emitList[k + 1] : k + 1;
+        const idx0 = (oldestSlot + s0) % ringLen;
+        const idx1 = (oldestSlot + s1) % ringLen;
+        const t0 = this.trailTimes[idx0];
+        const t1 = this.trailTimes[idx1];
+        if (t0 < spawnTime) {
+          continue;
+        }
+
+        const age0 = now - t0;
+        const age1 = now - t1;
+        if (age1 >= trailDurationPhys) {
+          continue;
+        }
+
+        const slot0 = bodyBase + idx0 * 3;
+        const slot1 = bodyBase + idx1 * 3;
+        let x0 = this.trailPos[slot0];
+        let y0 = this.trailPos[slot0 + 1];
+        let z0 = this.trailPos[slot0 + 2];
+        let x1 = this.trailPos[slot1];
+        let y1 = this.trailPos[slot1 + 1];
+        let z1 = this.trailPos[slot1 + 2];
+
+        if (hasSelected) {
+          const sOff0 = idx0 * 3;
+          const sOff1 = idx1 * 3;
+          const spx0 = this.selectedTrailPos[sOff0];
+          const spy0 = this.selectedTrailPos[sOff0 + 1];
+          const spz0 = this.selectedTrailPos[sOff0 + 2];
+          const spx1 = this.selectedTrailPos[sOff1];
+          const spy1 = this.selectedTrailPos[sOff1 + 1];
+          const spz1 = this.selectedTrailPos[sOff1 + 2];
+          let rx0 = x0 - spx0;
+          let ry0 = y0 - spy0;
+          let rx1 = x1 - spx1;
+          let ry1 = y1 - spy1;
+          if (corotate) {
+            const t0Ang = Math.hypot(spx0, spy0) > 1e-5 ? Math.atan2(spy0, spx0) : thetaNow;
+            const d0 = thetaNow - t0Ang;
+            const c0 = Math.cos(d0);
+            const s0Sin = Math.sin(d0);
+            const nx0 = rx0 * c0 - ry0 * s0Sin;
+            const ny0 = rx0 * s0Sin + ry0 * c0;
+            rx0 = nx0;
+            ry0 = ny0;
+
+            const t1Ang = Math.hypot(spx1, spy1) > 1e-5 ? Math.atan2(spy1, spx1) : thetaNow;
+            const d1 = thetaNow - t1Ang;
+            const c1 = Math.cos(d1);
+            const s1Sin = Math.sin(d1);
+            const nx1 = rx1 * c1 - ry1 * s1Sin;
+            const ny1 = rx1 * s1Sin + ry1 * c1;
+            rx1 = nx1;
+            ry1 = ny1;
+          }
+          x0 = sxNow + rx0;
+          y0 = syNow + ry0;
+          z0 = szNow + (z0 - spz0);
+          x1 = sxNow + rx1;
+          y1 = syNow + ry1;
+          z1 = szNow + (z1 - spz1);
+        }
+
+        let alpha0: number;
+        if (age0 > trailDurationPhys) {
+          const denom = Math.max(1e-9, age0 - age1);
+          const frac = clamp((age0 - trailDurationPhys) / denom, 0, 1);
+          x0 += (x1 - x0) * frac;
+          y0 += (y1 - y0) * frac;
+          z0 += (z1 - z0) * frac;
+          alpha0 = 0;
+        } else {
+          const u0 = clamp(1 - age0 * invDur, 0, 1);
+          alpha0 = u0 * u0 * baseAlpha;
+        }
+
+        const u1 = clamp(1 - age1 * invDur, 0, 1);
+        const alpha1 = u1 * u1 * baseAlpha;
+
+        const o0 = vCount * 7;
+        out[o0] = x0;
+        out[o0 + 1] = y0;
+        out[o0 + 2] = z0;
+        out[o0 + 3] = r;
+        out[o0 + 4] = g;
+        out[o0 + 5] = bl;
+        out[o0 + 6] = alpha0;
+
+        const o1 = (vCount + 1) * 7;
+        out[o1] = x1;
+        out[o1 + 1] = y1;
+        out[o1 + 2] = z1;
+        out[o1 + 3] = r;
+        out[o1 + 4] = g;
+        out[o1 + 5] = bl;
+        out[o1 + 6] = alpha1;
+
+        vCount += 2;
+      }
+
+      // Live head segment from newest sample to current particle position
+      const tNewest = this.trailTimes[newestSlot];
+      const ageNewest = now - tNewest;
+      if (tNewest >= spawnTime && ageNewest > 0 && ageNewest < trailDurationPhys) {
+        const slotN = bodyBase + newestSlot * 3;
+        const p3 = bodyIdx * 3;
+        const uN = clamp(1 - ageNewest * invDur, 0, 1);
+
+        let xN = this.trailPos[slotN];
+        let yN = this.trailPos[slotN + 1];
+        let zN = this.trailPos[slotN + 2];
+        if (hasSelected) {
+          const sOffN = newestSlot * 3;
+          const spxN = this.selectedTrailPos[sOffN];
+          const spyN = this.selectedTrailPos[sOffN + 1];
+          const spzN = this.selectedTrailPos[sOffN + 2];
+          let rxN = xN - spxN;
+          let ryN = yN - spyN;
+          if (corotate) {
+            const tNAng = Math.hypot(spxN, spyN) > 1e-5 ? Math.atan2(spyN, spxN) : thetaNow;
+            const dN = thetaNow - tNAng;
+            const cN = Math.cos(dN);
+            const sNSin = Math.sin(dN);
+            const nxN = rxN * cN - ryN * sNSin;
+            const nyN = rxN * sNSin + ryN * cN;
+            rxN = nxN;
+            ryN = nyN;
+          }
+          xN = sxNow + rxN;
+          yN = syNow + ryN;
+          zN = szNow + (zN - spzN);
+        }
+
+        const o0 = vCount * 7;
+        out[o0] = xN;
+        out[o0 + 1] = yN;
+        out[o0 + 2] = zN;
+        out[o0 + 3] = r;
+        out[o0 + 4] = g;
+        out[o0 + 5] = bl;
+        out[o0 + 6] = uN * uN * baseAlpha;
+
+        const o1 = (vCount + 1) * 7;
+        out[o1] = this.pos[p3];
+        out[o1 + 1] = this.pos[p3 + 1];
+        out[o1 + 2] = this.pos[p3 + 2];
+        out[o1 + 3] = r;
+        out[o1 + 4] = g;
+        out[o1 + 5] = bl;
+        out[o1 + 6] = baseAlpha;
+
+        vCount += 2;
+      }
+    }
+
+    return vCount;
+  }
+
+  packRenderBuffer(
+    out: Float32Array,
+    colorMode: ColorMode,
+    cameraDir: [number, number, number]
+  ): void {
+    const n = this.count;
+    const pos = this.pos;
+    const vel = this.vel;
+    const mass = this.mass;
+    const rho = this.rho;
+    const type = this.type;
+    const ign = this.ignition;
+    const burst = this.starburst;
+    const sizeFactor = this.sizeFactor;
+    const invRefRho = 1 / Math.max(1e-12, this.refRho);
+    const R = this.regime.radiusPhys;
+    const isStellar = this.regime.kind === 'stellar';
+    const velToKmS = this.regime.velToKmS;
+    const avgMass = this.totalBaryonMass / n;
+    const isCentral = this.config.massDistribution === 'central-dominant';
+
+    const logMin = Math.log10(Math.max(1e-18, this.massSummary.min));
+    const logMax = Math.log10(Math.max(1e-18, this.massSummary.max));
+    const invLogSpan = logMax - logMin > 1e-6 ? 1 / (logMax - logMin) : 0;
+
+    const cdx = cameraDir[0];
+    const cdy = cameraDir[1];
+    const cdz = cameraDir[2];
+    const hasSelVel =
+      this.selectedBodyIdx !== null &&
+      this.selectedBodyIdx >= 0 &&
+      this.selectedBodyIdx < n;
+    const rvx = hasSelVel ? vel[this.selectedBodyIdx! * 3] : 0;
+    const rvy = hasSelVel ? vel[this.selectedBodyIdx! * 3 + 1] : 0;
+    const rvz = hasSelVel ? vel[this.selectedBodyIdx! * 3 + 2] : 0;
+
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const o7 = i * 7;
+
+      const x = pos[i3];
+      const y = pos[i3 + 1];
+      const z = pos[i3 + 2];
+
+      out[o7] = x;
+      out[o7 + 1] = y;
+      out[o7 + 2] = z;
+
+      const pType = type[i];
+      const densityLog = clamp(
+        Math.log10(1 + rho[i] * invRefRho * 2.5) * 0.52,
+        0,
+        1.4
+      );
+      const bVal = burst[i];
+      const iVal = ign[i];
+      const relMass = mass[i] / Math.max(1e-18, avgMass);
+      const massLumBoost = clamp(Math.pow(relMass, 0.22), 0.78, 1.65);
+
+      let r = 1;
+      let g = 1;
+      let b = 1;
+      let size = sizeFactor[i];
+
+      if (colorMode === 'mass') {
+        const t =
+          invLogSpan > 0
+            ? clamp(
+                (Math.log10(Math.max(1e-18, mass[i])) - logMin) * invLogSpan,
+                0,
+                1
+              )
+            : 0.5;
+        if (t < 0.5) {
+          const u = t * 2;
+          // Cool violet -> sky cyan
+          r = 0.52 - 0.1 * u;
+          g = 0.34 + 0.52 * u;
+          b = 0.92 + 0.2 * u;
+        } else {
+          const u = (t - 0.5) * 2;
+          // Sky cyan -> golden-white massive giants
+          r = 0.42 + 1.04 * u;
+          g = 0.86 + 0.46 * u;
+          b = 1.12 - 0.44 * u + 0.82 * Math.pow(u, 3);
+        }
+        const lum = 0.8 + 0.7 * t;
+        r *= lum;
+        g *= lum;
+        b *= lum;
+      } else if (colorMode === 'physical') {
+        if (isCentral && i === 0) {
+          r = 1.55;
+          g = 1.28;
+          b = 0.74;
+        } else if (isStellar) {
+          const pal = STELLAR_PALETTE[i % STELLAR_PALETTE.length];
+          r = pal[0] * 1.25 * massLumBoost;
+          g = pal[1] * 1.25 * massLumBoost;
+          b = pal[2] * 1.25 * massLumBoost;
+          size *= 1.45;
+        } else if (pType === 1) {
+          const coreHeat = clamp(
+            1 - Math.sqrt(x * x + y * y + z * z) / (0.4 * R),
+            0,
+            1
+          );
+          r = (1.0 + 0.25 * coreHeat) * massLumBoost;
+          g = (0.74 + 0.16 * coreHeat) * massLumBoost;
+          b = (0.44 + 0.22 * coreHeat) * massLumBoost;
+          size *= 1.05 + 0.25 * coreHeat;
+        } else if (pType === 2) {
+          r = 0.56 * massLumBoost;
+          g = 0.65 * massLumBoost;
+          b = 0.88 * massLumBoost;
+          size *= 0.72;
+        } else {
+          const cloudWeight = 1 - iVal;
+          const armEnergy = clamp(bVal * 1.45 + densityLog * 0.42, 0, 1.3);
+
+          const nebR = 0.32 + 0.28 * densityLog;
+          const nebG = 0.34 + 0.22 * densityLog;
+          const nebB = 0.76 + 0.3 * densityLog;
+
+          const h2Knot = clamp((bVal - 0.42) * 1.9, 0, 0.75);
+          const starR = 0.56 + 0.38 * iVal + 0.45 * h2Knot + 0.25 * armEnergy;
+          const starG = 0.74 + 0.14 * iVal - 0.18 * h2Knot + 0.26 * armEnergy;
+          const starB = 1.08 - 0.22 * iVal + 0.15 * h2Knot + 0.25 * armEnergy;
+
+          r = nebR * cloudWeight + starR * iVal;
+          g = nebG * cloudWeight + starG * iVal;
+          b = nebB * cloudWeight + starB * iVal;
+
+          const lum =
+            (0.55 + 0.45 * iVal + 0.65 * bVal + 0.2 * densityLog) * massLumBoost;
+          r *= lum;
+          g *= lum;
+          b *= lum;
+          size *= 0.88 + 0.6 * bVal + 0.3 * cloudWeight;
+        }
+      } else if (colorMode === 'doppler') {
+        const vx = vel[i3] - rvx;
+        const vy = vel[i3 + 1] - rvy;
+        const vz = vel[i3 + 2] - rvz;
+        const vLos = (vx * cdx + vy * cdy + vz * cdz) * velToKmS;
+        const vNormScale = isStellar ? 25 : this.regime.kind === 'cluster' ? 12 : 260;
+        const norm = clamp(vLos / vNormScale, -1, 1);
+
+        if (norm < 0) {
+          const t = -norm;
+          r = 0.88 - 0.64 * t;
+          g = 0.92 - 0.26 * t;
+          b = 0.96 + 0.34 * t;
+        } else {
+          const t = norm;
+          r = 0.9 + 0.45 * t;
+          g = 0.88 - 0.55 * t;
+          b = 0.85 - 0.68 * t;
+        }
+        const lum = isStellar ? 1.25 : 0.72 + 0.4 * densityLog;
+        r *= lum;
+        g *= lum;
+        b *= lum;
+      } else if (colorMode === 'density') {
+        const d = clamp(densityLog * 0.88, 0, 1);
+        if (d < 0.35) {
+          const t = d / 0.35;
+          r = 0.16 + 0.56 * t;
+          g = 0.12 + 0.1 * t;
+          b = 0.52 + 0.38 * t;
+        } else if (d < 0.72) {
+          const t = (d - 0.35) / 0.37;
+          r = 0.72 + 0.45 * t;
+          g = 0.22 + 0.46 * t;
+          b = 0.9 - 0.55 * t;
+        } else {
+          const t = (d - 0.72) / 0.28;
+          r = 1.17 + 0.35 * t;
+          g = 0.68 + 0.65 * t;
+          b = 0.35 + 0.95 * t;
+        }
+        size *= 0.85 + 0.55 * d;
+      } else {
+        if (pType === 0) {
+          r = 0.38;
+          g = 0.82;
+          b = 1.18;
+        } else if (pType === 1) {
+          r = 1.15;
+          g = 0.78;
+          b = 0.32;
+        } else {
+          r = 0.74;
+          g = 0.52;
+          b = 1.05;
+        }
+        const lum = isStellar ? 1.2 : 0.72 + 0.35 * densityLog;
+        r *= lum;
+        g *= lum;
+        b *= lum;
+      }
+
+      out[o7 + 3] = r;
+      out[o7 + 4] = g;
+      out[o7 + 5] = b;
+      out[o7 + 6] = pType === 3 ? -Math.max(4.4, size) : size;
+    }
+  }
+
+  getStats(fps: number): SimStats {
+    const n = this.count;
+    const pos = this.pos;
+    const vel = this.vel;
+    const mass = this.mass;
+    const radii =
+      this.radiiScratch.length >= n ? this.radiiScratch : new Float32Array(n);
+
+    let sumZ2 = 0;
+    let sumRCyl2 = 0;
+    let totalLz = 0;
+    let sumM = 0;
+    let maxOrbitalSpeed = 0;
+
+    const maxR = Math.max(2, this.regime.radiusPhys * 1.4);
+    const numBins = 16;
+    const binVtan = new Float64Array(numBins);
+    const binCount = new Int32Array(numBins);
+    const binMass = new Float64Array(numBins);
+
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const x = pos[i3];
+      const y = pos[i3 + 1];
+      const z = pos[i3 + 2];
+      const vx = vel[i3];
+      const vy = vel[i3 + 1];
+      const vz = vel[i3 + 2];
+      const m = mass[i];
+
+      const rCyl2 = x * x + y * y;
+      const rCyl = Math.sqrt(rCyl2);
+      const r3d = Math.sqrt(rCyl2 + z * z);
+      radii[i] = r3d;
+
+      sumZ2 += z * z;
+      sumRCyl2 += rCyl2;
+
+      const lz = x * vy - y * vx;
+      totalLz += m * lz;
+      sumM += m;
+
+      const speed = Math.sqrt(vx * vx + vy * vy + vz * vz);
+      if (speed > maxOrbitalSpeed) {
+        maxOrbitalSpeed = speed;
+      }
+
+      if (rCyl < maxR) {
+        const b = Math.min(numBins - 1, ((rCyl / maxR) * numBins) | 0);
+        binMass[b] += m;
+        if (rCyl > 1e-4) {
+          const vTan = lz / rCyl;
+          binVtan[b] += Math.abs(vTan);
+          binCount[b]++;
+        }
+      }
+    }
+
+    const { rotationCurve, rotationCurveKeplerian } = buildRotationCurves(
+      binVtan,
+      binCount,
+      binMass,
+      maxR,
+      this.regime.G,
+      this.regime.velToKmS
+    );
+    const energy = this.computeEnergyTelemetry();
+
+    const rmsZ = Math.sqrt(sumZ2 / n);
+    const rmsR = Math.sqrt(sumRCyl2 / n);
+    const diskFlatness = rmsR > 1e-4 ? rmsZ / rmsR : 1.0;
+
+    let peakVelPhys = 0;
+    if (n <= 25) {
+      peakVelPhys = maxOrbitalSpeed;
+    } else {
+      for (let b = 0; b < numBins; b++) {
+        if (binCount[b] >= 6) {
+          const avg = binVtan[b] / binCount[b];
+          if (avg > peakVelPhys) {
+            peakVelPhys = avg;
+          }
+        }
+      }
+      if (peakVelPhys === 0) {
+        peakVelPhys = maxOrbitalSpeed;
+      }
+    }
+
+    const sampleStep = Math.max(1, (n / 1024) | 0);
+    const sampleRadii: number[] = [];
+    for (let i = 0; i < n; i += sampleStep) {
+      sampleRadii.push(radii[i]);
+    }
+    sampleRadii.sort((a, b) => a - b);
+    const halfMassRadius = sampleRadii[sampleRadii.length >> 1] ?? 0;
+
+    const starCount = Math.max(2, Math.round(this.config.starCount));
+    const starsPerBody = starCount / n;
+
+    return {
+      timeValue: this.timeValue,
+      timeUnit: this.regime.timeUnit,
+      baseDt: this.regime.dtPhys,
+      maxTrailDuration: this.regime.maxTrailDuration,
+      epochDuration: this.regime.epochDuration,
+      phase: this.classifyPhase(diskFlatness),
+      fps,
+      starCount,
+      particleCount: n,
+      starsPerBody,
+      solverMode: this.regime.solverMode,
+      backend: 'webgl2',
+      adaptiveFactor: this.lastAdaptiveFactor,
+      regimeKind: this.regime.kind,
+      lengthUnit: this.regime.lengthUnit,
+      diskFlatness,
+      halfMassRadius,
+      peakRotationKmS: peakVelPhys * this.regime.velToKmS,
+      angularMomentumZ: sumM > 0 ? totalLz : 0,
+      massMin: this.massSummary.min,
+      massMax: this.massSummary.max,
+      massMedian: this.massSummary.median,
+      massRatioActual: this.massSummary.ratio,
+      massHistogram: this.massSummary.histogram,
+      rotationCurve,
+      rotationCurveKeplerian,
+      virialRatio: energy.virialRatio,
+      totalEnergy: energy.totalEnergy,
+      energyDriftPct: energy.energyDriftPct,
+      mergedCount: this.mergedCount,
+    };
+  }
+
+  private classifyPhase(diskFlatness: number): GalaxyPhase {
+    if (this.count === 2) {
+      return 'Binary Orbit';
+    }
+    if (this.count <= 25) {
+      return 'Few-Body System';
+    }
+    if (this.regime.kind === 'cluster') {
+      return this.timeValue < this.regime.tDyn * 2.5
+        ? 'Cluster Collapse'
+        : 'Virialized Cluster';
+    }
+
+    const tFrac = this.timeValue / Math.max(1e-6, this.regime.epochDuration);
+    if (tFrac < 0.025) {
+      return 'Protogalactic Cloud';
+    }
+    if (tFrac < 0.12) {
+      return 'Gravitational Collapse';
+    }
+    if (
+      tFrac < 0.28 &&
+      diskFlatness > Math.max(0.24, this.initialFlatness * 0.55)
+    ) {
+      return 'Disk Settling';
+    }
+    if (tFrac < 0.64) {
+      return 'Spiral Structure';
+    }
+    return 'Mature Galaxy';
+  }
+}
