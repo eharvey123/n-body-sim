@@ -77,3 +77,56 @@ export function integratePreviewArc(
 
   return out;
 }
+
+/**
+ * Exact rolling-window event rate counter (events/sec) avoiding the upward
+ * bias of exponentially averaging 1/dt over noisy frame intervals.
+ */
+export class RollingRateCounter {
+  private count = 0;
+  private windowStart = 0;
+  private rate: number;
+
+  constructor(initialRate = 60) {
+    this.rate = initialRate;
+  }
+
+  tick(now: number, windowMs = 400): number {
+    if (this.windowStart === 0) {
+      this.windowStart = now;
+      this.count = 0;
+      return this.rate;
+    }
+    this.count++;
+    const elapsed = now - this.windowStart;
+    if (elapsed >= windowMs) {
+      this.rate = (this.count * 1000) / elapsed;
+      this.count = 0;
+      this.windowStart = now;
+    }
+    return this.rate;
+  }
+
+  /**
+   * Returns current rate, decaying gracefully if an ongoing slow step
+   * exceeds `stallMs` without completing yet.
+   */
+  peek(now: number, stallMs = 800): number {
+    if (this.windowStart === 0) return this.rate;
+    const elapsed = now - this.windowStart;
+    if (elapsed > stallMs) {
+      return Math.min(this.rate, ((this.count + 1) * 1000) / elapsed);
+    }
+    return this.rate;
+  }
+
+  reset(now = 0, initialRate = 0): void {
+    this.windowStart = now;
+    this.count = 0;
+    this.rate = initialRate;
+  }
+
+  get value(): number {
+    return this.rate;
+  }
+}

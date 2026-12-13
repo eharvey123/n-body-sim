@@ -26,6 +26,17 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+export interface DarkMatterHaloInit {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  massFrac: number;
+  scaleRadius: number;
+}
+
 export interface InitialCloudBuffers {
   pos: Float32Array;
   vel: Float32Array;
@@ -36,6 +47,7 @@ export interface InitialCloudBuffers {
   sizeFactor: Float32Array;
   totalBaryonMass: number;
   refRho: number;
+  halos?: DarkMatterHaloInit[];
 }
 
 function zeroCenterOfMass(
@@ -293,6 +305,44 @@ function populateMatureGalaxies(
   applyMassSizeCoupling(sizeFactor, mass, avgMass, isCentral, false);
   zeroCenterOfMass(pos, vel, mass, n);
 
+  const halos: DarkMatterHaloInit[] = [];
+  if (regime.dmWeight > 0 || regime.coreAnchorWeight > 0) {
+    let sumMass = 0;
+    for (const gal of galaxies) sumMass += gal.galMass;
+    const invTot = 1 / Math.max(1e-12, sumMass);
+    for (const gal of galaxies) {
+      let mx = 0;
+      let my = 0;
+      let mz = 0;
+      let mvx = 0;
+      let mvy = 0;
+      let mvz = 0;
+      let mSum = 0;
+      for (let i = gal.start; i < gal.end; i++) {
+        const m = mass[i];
+        const i3 = i * 3;
+        mx += pos[i3] * m;
+        my += pos[i3 + 1] * m;
+        mz += pos[i3 + 2] * m;
+        mvx += vel[i3] * m;
+        mvy += vel[i3 + 1] * m;
+        mvz += vel[i3 + 2] * m;
+        mSum += m;
+      }
+      const invM = 1 / Math.max(1e-12, mSum);
+      halos.push({
+        x: mx * invM,
+        y: my * invM,
+        z: mz * invM,
+        vx: mvx * invM,
+        vy: mvy * invM,
+        vz: mvz * invM,
+        massFrac: gal.galMass * invTot,
+        scaleRadius: 0.72 * Math.max(gal.galRad * 1.35, 0.45 * R),
+      });
+    }
+  }
+
   const volume = (4 / 3) * Math.PI * R * R * R * 0.4;
   const refRho = totalBaryonMass / Math.max(1, volume);
 
@@ -306,6 +356,7 @@ function populateMatureGalaxies(
     sizeFactor,
     totalBaryonMass,
     refRho,
+    halos: halos.length > 0 ? halos : undefined,
   };
 }
 

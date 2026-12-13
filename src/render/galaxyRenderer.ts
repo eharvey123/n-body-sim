@@ -84,6 +84,32 @@ export class GalaxyRenderer {
   private readonly blurProgram: WebGLProgram;
   private readonly compositeProgram: WebGLProgram;
 
+  private readonly uBgViewProj: WebGLUniformLocation | null;
+  private readonly uBgDpr: WebGLUniformLocation | null;
+  private readonly uBgWorldScale: WebGLUniformLocation | null;
+  private readonly uGridViewProj: WebGLUniformLocation | null;
+  private readonly uTrailViewProj: WebGLUniformLocation | null;
+  private readonly uGalViewProj: WebGLUniformLocation | null;
+  private readonly uGalViewportH: WebGLUniformLocation | null;
+  private readonly uGalStarSize: WebGLUniformLocation | null;
+  private readonly uGalWorldScale: WebGLUniformLocation | null;
+  private readonly uGalParticleScale: WebGLUniformLocation | null;
+  private readonly uGalHdrBoost: WebGLUniformLocation | null;
+  private readonly uFlashViewProj: WebGLUniformLocation | null;
+  private readonly uFlashViewportH: WebGLUniformLocation | null;
+  private readonly uFlashStarSize: WebGLUniformLocation | null;
+  private readonly uFlashParticleScale: WebGLUniformLocation | null;
+  private readonly uFlashWorldScale: WebGLUniformLocation | null;
+  private readonly uFlashHdrBoost: WebGLUniformLocation | null;
+  private readonly uBrightScene: WebGLUniformLocation | null;
+  private readonly uBlurTex: WebGLUniformLocation | null;
+  private readonly uBlurDir: WebGLUniformLocation | null;
+  private readonly uCompScene: WebGLUniformLocation | null;
+  private readonly uCompBloom: WebGLUniformLocation | null;
+  private readonly uCompExposure: WebGLUniformLocation | null;
+  private readonly uCompBloomStrength: WebGLUniformLocation | null;
+  private readonly uCompHdrOutput: WebGLUniformLocation | null;
+
   private readonly bgVao: WebGLVertexArrayObject;
   private readonly bgVbo: WebGLBuffer;
   private readonly bgCount = 2400;
@@ -153,6 +179,32 @@ export class GalaxyRenderer {
     this.brightProgram = createProgram(gl, QUAD_VERT, BRIGHT_FRAG);
     this.blurProgram = createProgram(gl, QUAD_VERT, BLUR_FRAG);
     this.compositeProgram = createProgram(gl, QUAD_VERT, COMPOSITE_FRAG);
+
+    this.uBgViewProj = gl.getUniformLocation(this.bgProgram, 'uViewProj');
+    this.uBgDpr = gl.getUniformLocation(this.bgProgram, 'uDpr');
+    this.uBgWorldScale = gl.getUniformLocation(this.bgProgram, 'uWorldScale');
+    this.uGridViewProj = gl.getUniformLocation(this.gridProgram, 'uViewProj');
+    this.uTrailViewProj = gl.getUniformLocation(this.trailProgram, 'uViewProj');
+    this.uGalViewProj = gl.getUniformLocation(this.galaxyProgram, 'uViewProj');
+    this.uGalViewportH = gl.getUniformLocation(this.galaxyProgram, 'uViewportHeight');
+    this.uGalStarSize = gl.getUniformLocation(this.galaxyProgram, 'uStarSize');
+    this.uGalWorldScale = gl.getUniformLocation(this.galaxyProgram, 'uWorldScale');
+    this.uGalParticleScale = gl.getUniformLocation(this.galaxyProgram, 'uParticleScale');
+    this.uGalHdrBoost = gl.getUniformLocation(this.galaxyProgram, 'uHdrCoreBoost');
+    this.uFlashViewProj = gl.getUniformLocation(this.flashProgram, 'uViewProj');
+    this.uFlashViewportH = gl.getUniformLocation(this.flashProgram, 'uViewportHeight');
+    this.uFlashStarSize = gl.getUniformLocation(this.flashProgram, 'uStarSize');
+    this.uFlashParticleScale = gl.getUniformLocation(this.flashProgram, 'uParticleScale');
+    this.uFlashWorldScale = gl.getUniformLocation(this.flashProgram, 'uWorldScale');
+    this.uFlashHdrBoost = gl.getUniformLocation(this.flashProgram, 'uHdrCoreBoost');
+    this.uBrightScene = gl.getUniformLocation(this.brightProgram, 'uScene');
+    this.uBlurTex = gl.getUniformLocation(this.blurProgram, 'uTex');
+    this.uBlurDir = gl.getUniformLocation(this.blurProgram, 'uDirection');
+    this.uCompScene = gl.getUniformLocation(this.compositeProgram, 'uScene');
+    this.uCompBloom = gl.getUniformLocation(this.compositeProgram, 'uBloom');
+    this.uCompExposure = gl.getUniformLocation(this.compositeProgram, 'uExposure');
+    this.uCompBloomStrength = gl.getUniformLocation(this.compositeProgram, 'uBloomStrength');
+    this.uCompHdrOutput = gl.getUniformLocation(this.compositeProgram, 'uHdrOutput');
 
     // 1. Background starfield VAO
     const bgData = new Float32Array(this.bgCount * 7);
@@ -406,7 +458,9 @@ export class GalaxyRenderer {
     visual: VisualConfig,
     radiusPhys: number,
     trailBuffer?: Float32Array,
-    trailVertexCount = 0
+    trailVertexCount = 0,
+    uploadParticles = true,
+    uploadTrails = true
   ): void {
     const gl = this.gl;
     if (!this.sceneTarget || !this.bloomA || !this.bloomB) {
@@ -417,20 +471,22 @@ export class GalaxyRenderer {
     const bloomB = this.bloomB!;
     const worldScale = Math.max(0.02, radiusPhys / 32.0);
 
-    // Upload particle vertex data
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.galaxyVbo);
-    if (particleCount !== this.allocatedParticles) {
-      gl.bufferData(gl.ARRAY_BUFFER, particleCount * 7 * 4, gl.DYNAMIC_DRAW);
-      this.allocatedParticles = particleCount;
+    // Upload particle vertex data only when particles changed
+    if (uploadParticles) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.galaxyVbo);
+      if (particleCount > this.allocatedParticles) {
+        gl.bufferData(gl.ARRAY_BUFFER, particleCount * 7 * 4, gl.DYNAMIC_DRAW);
+        this.allocatedParticles = particleCount;
+      }
+      gl.bufferSubData(
+        gl.ARRAY_BUFFER,
+        0,
+        particleBuffer.subarray(0, particleCount * 7)
+      );
     }
-    gl.bufferSubData(
-      gl.ARRAY_BUFFER,
-      0,
-      particleBuffer.subarray(0, particleCount * 7)
-    );
 
-    // Upload trail vertex data if active
-    if (trailBuffer && trailVertexCount > 0) {
+    // Upload trail vertex data if active and updated
+    if (uploadTrails && trailBuffer && trailVertexCount > 0) {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.trailVbo);
       if (trailVertexCount > this.allocatedTrailVerts) {
         this.allocatedTrailVerts = Math.max(trailVertexCount, 4096);
@@ -459,16 +515,9 @@ export class GalaxyRenderer {
 
     // Background stars
     gl.useProgram(this.bgProgram);
-    gl.uniformMatrix4fv(
-      gl.getUniformLocation(this.bgProgram, 'uViewProj'),
-      false,
-      viewProj
-    );
-    gl.uniform1f(gl.getUniformLocation(this.bgProgram, 'uDpr'), this.dpr);
-    gl.uniform1f(
-      gl.getUniformLocation(this.bgProgram, 'uWorldScale'),
-      worldScale
-    );
+    gl.uniformMatrix4fv(this.uBgViewProj, false, viewProj);
+    gl.uniform1f(this.uBgDpr, this.dpr);
+    gl.uniform1f(this.uBgWorldScale, worldScale);
     gl.bindVertexArray(this.bgVao);
     gl.drawArrays(gl.POINTS, 0, this.bgCount);
 
@@ -476,11 +525,7 @@ export class GalaxyRenderer {
     if (visual.showReferenceGrid) {
       this.rebuildReferenceGrid(radiusPhys);
       gl.useProgram(this.gridProgram);
-      gl.uniformMatrix4fv(
-        gl.getUniformLocation(this.gridProgram, 'uViewProj'),
-        false,
-        viewProj
-      );
+      gl.uniformMatrix4fv(this.uGridViewProj, false, viewProj);
       gl.bindVertexArray(this.gridVao);
       gl.drawArrays(gl.LINES, 0, this.gridVertexCount);
     }
@@ -488,34 +533,17 @@ export class GalaxyRenderer {
     // Orbital trails for 2-body / few-body systems
     if (trailVertexCount > 0) {
       gl.useProgram(this.trailProgram);
-      gl.uniformMatrix4fv(
-        gl.getUniformLocation(this.trailProgram, 'uViewProj'),
-        false,
-        viewProj
-      );
+      gl.uniformMatrix4fv(this.uTrailViewProj, false, viewProj);
       gl.bindVertexArray(this.trailVao);
       gl.drawArrays(gl.LINES, 0, trailVertexCount);
     }
 
     // N-body stars / super-particles
     gl.useProgram(this.galaxyProgram);
-    gl.uniformMatrix4fv(
-      gl.getUniformLocation(this.galaxyProgram, 'uViewProj'),
-      false,
-      viewProj
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.galaxyProgram, 'uViewportHeight'),
-      sceneTarget.height
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.galaxyProgram, 'uStarSize'),
-      visual.starSize
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.galaxyProgram, 'uWorldScale'),
-      worldScale
-    );
+    gl.uniformMatrix4fv(this.uGalViewProj, false, viewProj);
+    gl.uniform1f(this.uGalViewportH, sceneTarget.height);
+    gl.uniform1f(this.uGalStarSize, visual.starSize);
+    gl.uniform1f(this.uGalWorldScale, worldScale);
 
     const particleScale =
       particleCount <= 25
@@ -523,16 +551,10 @@ export class GalaxyRenderer {
         : particleCount <= 1000
           ? 1.55
           : Math.min(1.5, Math.max(0.55, Math.sqrt(50000 / particleCount)));
-    gl.uniform1f(
-      gl.getUniformLocation(this.galaxyProgram, 'uParticleScale'),
-      particleScale
-    );
+    gl.uniform1f(this.uGalParticleScale, particleScale);
     const useHdrBoost =
       (this.hdrSwapchainActive || this.hdrDisplayScreen) && visual.hdrDisplay;
-    gl.uniform1f(
-      gl.getUniformLocation(this.galaxyProgram, 'uHdrCoreBoost'),
-      useHdrBoost ? 2.4 : 1.0
-    );
+    gl.uniform1f(this.uGalHdrBoost, useHdrBoost ? 2.4 : 1.0);
 
     gl.bindVertexArray(this.galaxyVao);
     gl.drawArrays(gl.POINTS, 0, particleCount);
@@ -560,31 +582,12 @@ export class GalaxyRenderer {
 
       if (writeIdx > 0) {
         gl.useProgram(this.flashProgram);
-        gl.uniformMatrix4fv(
-          gl.getUniformLocation(this.flashProgram, 'uViewProj'),
-          false,
-          viewProj
-        );
-        gl.uniform1f(
-          gl.getUniformLocation(this.flashProgram, 'uViewportHeight'),
-          sceneTarget.height
-        );
-        gl.uniform1f(
-          gl.getUniformLocation(this.flashProgram, 'uStarSize'),
-          visual.starSize
-        );
-        gl.uniform1f(
-          gl.getUniformLocation(this.flashProgram, 'uParticleScale'),
-          particleScale
-        );
-        gl.uniform1f(
-          gl.getUniformLocation(this.flashProgram, 'uWorldScale'),
-          worldScale
-        );
-        gl.uniform1f(
-          gl.getUniformLocation(this.flashProgram, 'uHdrCoreBoost'),
-          useHdrBoost ? 2.4 : 1.0
-        );
+        gl.uniformMatrix4fv(this.uFlashViewProj, false, viewProj);
+        gl.uniform1f(this.uFlashViewportH, sceneTarget.height);
+        gl.uniform1f(this.uFlashStarSize, visual.starSize);
+        gl.uniform1f(this.uFlashParticleScale, particleScale);
+        gl.uniform1f(this.uFlashWorldScale, worldScale);
+        gl.uniform1f(this.uFlashHdrBoost, useHdrBoost ? 2.4 : 1.0);
         gl.bindVertexArray(this.flashVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.flashVbo);
         gl.bufferSubData(
@@ -606,24 +609,22 @@ export class GalaxyRenderer {
       gl.useProgram(this.brightProgram);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, sceneTarget.tex);
-      gl.uniform1i(gl.getUniformLocation(this.brightProgram, 'uScene'), 0);
+      gl.uniform1i(this.uBrightScene, 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       gl.useProgram(this.blurProgram);
-      const texLoc = gl.getUniformLocation(this.blurProgram, 'uTex');
-      const dirLoc = gl.getUniformLocation(this.blurProgram, 'uDirection');
 
       for (let pass = 0; pass < 2; pass++) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
         gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
-        gl.uniform1i(texLoc, 0);
-        gl.uniform2f(dirLoc, 1 / bloomA.width, 0);
+        gl.uniform1i(this.uBlurTex, 0);
+        gl.uniform2f(this.uBlurDir, 1 / bloomA.width, 0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
         gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
-        gl.uniform1i(texLoc, 0);
-        gl.uniform2f(dirLoc, 0, 1 / bloomA.height);
+        gl.uniform1i(this.uBlurTex, 0);
+        gl.uniform2f(this.uBlurDir, 0, 1 / bloomA.height);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
     } else {
@@ -640,29 +641,20 @@ export class GalaxyRenderer {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, sceneTarget.tex);
-    gl.uniform1i(gl.getUniformLocation(this.compositeProgram, 'uScene'), 0);
+    gl.uniform1i(this.uCompScene, 0);
 
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
-    gl.uniform1i(gl.getUniformLocation(this.compositeProgram, 'uBloom'), 1);
+    gl.uniform1i(this.uCompBloom, 1);
 
-    gl.uniform1f(
-      gl.getUniformLocation(this.compositeProgram, 'uExposure'),
-      visual.exposure
-    );
-    gl.uniform1f(
-      gl.getUniformLocation(this.compositeProgram, 'uBloomStrength'),
-      visual.bloomStrength
-    );
+    gl.uniform1f(this.uCompExposure, visual.exposure);
+    gl.uniform1f(this.uCompBloomStrength, visual.bloomStrength);
     const hdrOutputMode = this.hdrSwapchainActive
       ? visual.hdrDisplay
         ? 1.0
         : 2.0
       : 0.0;
-    gl.uniform1f(
-      gl.getUniformLocation(this.compositeProgram, 'uHdrOutput'),
-      hdrOutputMode
-    );
+    gl.uniform1f(this.uCompHdrOutput, hdrOutputMode);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindVertexArray(null);
   }

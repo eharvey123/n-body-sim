@@ -87,6 +87,7 @@ export interface VisualConfig {
   trailDurationFrac: number;
   adaptiveTimestep: boolean;
   shortRangeP3M: boolean;
+  relativisticGR: boolean;
   corotatingFrame: boolean;
   mergersEnabled: boolean;
   mergeRadiusKpc: number;
@@ -102,6 +103,8 @@ export interface SimStats {
   epochDuration: number;
   phase: GalaxyPhase;
   fps: number;
+  /** Completed simulation physics updates per second when decoupled from display FPS (Web Worker). */
+  simFps?: number;
   starCount: number;
   particleCount: number;
   starsPerBody: number;

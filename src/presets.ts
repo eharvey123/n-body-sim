@@ -27,6 +27,7 @@ export const DEFAULT_VISUAL_CONFIG: VisualConfig = {
   trailDurationFrac: 0.035,
   adaptiveTimestep: true,
   shortRangeP3M: true,
+  relativisticGR: true,
   corotatingFrame: false,
   mergersEnabled: false,
   mergeRadiusKpc: MERGE_RAD_MIN_KPC,

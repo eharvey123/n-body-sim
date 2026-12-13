@@ -48,10 +48,50 @@ struct SimUniforms {
   mergeRadius: f32,
 
   realTimeSec: f32,
-  _padFlash0: u32,
-  _padFlash1: u32,
-  _padFlash2: u32,
+  relativisticGR: u32,
+  invC2: f32,
+  haloCount: u32,
+
+  halo0PosMass: vec4<f32>,
+  halo0Params: vec4<f32>,
+  halo1PosMass: vec4<f32>,
+  halo1Params: vec4<f32>,
 };
+
+fn evalHalosForce(u: SimUniforms, p: vec3<f32>) -> vec3<f32> {
+  var a = vec3<f32>(0.0);
+  if (u.haloCount >= 1u) {
+    let d0 = p - u.halo0PosMass.xyz;
+    let r2 = dot(d0, d0);
+    var f0 = 0.0;
+    if (u.halo0PosMass.w > 0.0) {
+      let r = sqrt(r2 + u.halo0Params.z * u.halo0Params.z);
+      let den = r + u.halo0Params.y;
+      f0 += -(u.gConst * u.halo0PosMass.w) / (den * den * r);
+    }
+    if (u.halo0Params.x > 0.0) {
+      let rc2 = r2 + u.halo0Params.w * u.halo0Params.w;
+      f0 += -(u.gConst * u.halo0Params.x) / (rc2 * sqrt(rc2));
+    }
+    a += d0 * f0;
+  }
+  if (u.haloCount >= 2u) {
+    let d1 = p - u.halo1PosMass.xyz;
+    let r2 = dot(d1, d1);
+    var f1 = 0.0;
+    if (u.halo1PosMass.w > 0.0) {
+      let r = sqrt(r2 + u.halo1Params.z * u.halo1Params.z);
+      let den = r + u.halo1Params.y;
+      f1 += -(u.gConst * u.halo1PosMass.w) / (den * den * r);
+    }
+    if (u.halo1Params.x > 0.0) {
+      let rc2 = r2 + u.halo1Params.w * u.halo1Params.w;
+      f1 += -(u.gConst * u.halo1Params.x) / (rc2 * sqrt(rc2));
+    }
+    a += d1 * f1;
+  }
+  return a;
+}
 `;
 
 export const VERLET_HALF_KICK_DRIFT_WGSL = /* wgsl */ `
@@ -126,24 +166,8 @@ fn main(
   }
 
   if (active) {
-    if (u.dmWeight > 0.0 || u.coreAnchorWeight > 0.0) {
-      let r2 = dot(myPos, myPos);
-      var factor = 0.0;
-      if (u.dmWeight > 0.0 && u.darkMatterRatio > 0.0) {
-        let epsDm = 0.25 * (u.radiusPhys / 32.0);
-        let aDm = 0.72 * u.radiusPhys;
-        let r = sqrt(r2 + epsDm * epsDm);
-        let denom = r + aDm;
-        let gmDm = u.gConst * u.dmWeight * u.darkMatterRatio * u.totalBaryonMass;
-        factor += -gmDm / (denom * denom * r);
-      }
-      if (u.coreAnchorWeight > 0.0) {
-        let epsCore = 1.2 * (u.radiusPhys / 32.0);
-        let rCore2 = r2 + epsCore * epsCore;
-        let gmCore = u.gConst * u.coreAnchorWeight * 0.025 * u.totalBaryonMass;
-        factor += -gmCore / (rCore2 * sqrt(rCore2));
-      }
-      aSum += myPos * factor;
+    if (u.haloCount > 0u) {
+      aSum += evalHalosForce(u, myPos);
     }
 
     acc[i] = vec4<f32>(aSum, 0.0);
@@ -460,19 +484,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let iy = (idx >> 5u) & 63u;
   let ix = idx >> 11u;
 
+  let xm2 = (ix - 2u) & 63u;
   let xm1 = (ix - 1u) & 63u;
   let xp1 = (ix + 1u) & 63u;
+  let xp2 = (ix + 2u) & 63u;
+  let ym2 = (iy - 2u) & 63u;
   let ym1 = (iy - 1u) & 63u;
   let yp1 = (iy + 1u) & 63u;
+  let yp2 = (iy + 2u) & 63u;
+  let zm2 = (iz - 2u) & 31u;
   let zm1 = (iz - 1u) & 31u;
   let zp1 = (iz + 1u) & 31u;
+  let zp2 = (iz + 2u) & 31u;
 
   let rowX0 = ix * 2048u;
   let rowY0 = iy * 32u;
 
-  let fx = (phi[xp1 * 2048u + rowY0 + iz] - phi[xm1 * 2048u + rowY0 + iz]) * (-0.5 * u.invDx);
-  let fy = (phi[rowX0 + yp1 * 32u + iz] - phi[rowX0 + ym1 * 32u + iz]) * (-0.5 * u.invDy);
-  let fz = (phi[rowX0 + rowY0 + zp1] - phi[rowX0 + rowY0 + zm1]) * (-0.5 * u.invDz);
+  let fx =
+    (-phi[xp2 * 2048u + rowY0 + iz] +
+      8.0 * phi[xp1 * 2048u + rowY0 + iz] -
+      8.0 * phi[xm1 * 2048u + rowY0 + iz] +
+      phi[xm2 * 2048u + rowY0 + iz]) *
+    (-u.invDx / 12.0);
+  let fy =
+    (-phi[rowX0 + yp2 * 32u + iz] +
+      8.0 * phi[rowX0 + yp1 * 32u + iz] -
+      8.0 * phi[rowX0 + ym1 * 32u + iz] +
+      phi[rowX0 + ym2 * 32u + iz]) *
+    (-u.invDy / 12.0);
+  let fz =
+    (-phi[rowX0 + rowY0 + zp2] +
+      8.0 * phi[rowX0 + rowY0 + zp1] -
+      8.0 * phi[rowX0 + rowY0 + zm1] +
+      phi[rowX0 + rowY0 + zm2]) *
+    (-u.invDz / 12.0);
 
   forceGrid[idx] = vec4<f32>(fx, fy, fz, rhoGrid[idx]);
 }
@@ -559,25 +604,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     aOut += d * invR3;
   }
 
-  // Analytic Hernquist DM halo + central core anchor
-  if (u.dmWeight > 0.0 || u.coreAnchorWeight > 0.0) {
-    let r2 = dot(p, p);
-    var factor = 0.0;
-    if (u.dmWeight > 0.0 && u.darkMatterRatio > 0.0) {
-      let epsDm = 0.25 * (u.radiusPhys / 32.0);
-      let aDm = 0.72 * u.radiusPhys;
-      let r = sqrt(r2 + epsDm * epsDm);
-      let denom = r + aDm;
-      let gmDm = u.gConst * u.dmWeight * u.darkMatterRatio * u.totalBaryonMass;
-      factor += -gmDm / (denom * denom * r);
-    }
-    if (u.coreAnchorWeight > 0.0) {
-      let epsCore = 1.2 * (u.radiusPhys / 32.0);
-      let rCore2 = r2 + epsCore * epsCore;
-      let gmCore = u.gConst * u.coreAnchorWeight * 0.025 * u.totalBaryonMass;
-      factor += -gmCore / (rCore2 * sqrt(rCore2));
-    }
-    aOut += p * factor;
+  // Live movable Hernquist DM halos + core anchors
+  if (u.haloCount > 0u) {
+    aOut += evalHalosForce(u, p);
   }
 
   acc[i] = vec4<f32>(aOut, 0.0);
@@ -653,24 +682,8 @@ fn evalLocalPM(p: vec3<f32>, c0PosMass: vec4<f32>) -> vec4<f32> {
     aOut += d * invR3;
   }
 
-  if (u.dmWeight > 0.0 || u.coreAnchorWeight > 0.0) {
-    let r2 = dot(p, p);
-    var factor = 0.0;
-    if (u.dmWeight > 0.0 && u.darkMatterRatio > 0.0) {
-      let epsDm = 0.25 * (u.radiusPhys / 32.0);
-      let aDm = 0.72 * u.radiusPhys;
-      let r = sqrt(r2 + epsDm * epsDm);
-      let denom = r + aDm;
-      let gmDm = u.gConst * u.dmWeight * u.darkMatterRatio * u.totalBaryonMass;
-      factor += -gmDm / (denom * denom * r);
-    }
-    if (u.coreAnchorWeight > 0.0) {
-      let epsCore = 1.2 * (u.radiusPhys / 32.0);
-      let rCore2 = r2 + epsCore * epsCore;
-      let gmCore = u.gConst * u.coreAnchorWeight * 0.025 * u.totalBaryonMass;
-      factor += -gmCore / (rCore2 * sqrt(rCore2));
-    }
-    aOut += p * factor;
+  if (u.haloCount > 0u) {
+    aOut += evalHalosForce(u, p);
   }
 
   return vec4<f32>(aOut, rhoOut);
@@ -820,7 +833,7 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
     workgroupBarrier();
   }
 
-  let subDiv = select(1u, clamp(u32(ceil(sMaxK[0] / 0.08)), 1u, 16u), u.adaptiveEnabled != 0u);
+  let subDiv = select(1u, clamp(u32(ceil(sMaxK[0] / 0.08)), 1u, 64u), u.adaptiveEnabled != 0u);
   let subDt = u.dt / f32(subDiv);
   let halfSub = 0.5 * subDt;
   var rhoOut = select(0.0, velRho[lid].w, active);
@@ -838,6 +851,9 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
     var rhoSum = 0.0;
     if (active) {
       let myPos = sPosMass[lid].xyz;
+      let myMass = sPosMass[lid].w;
+      let myVel = sVel[lid];
+      let vi2 = dot(myVel, myVel);
       for (var j = 0u; j < u.count; j = j + 1u) {
         let other = sPosMass[j];
         let d = other.xyz - myPos;
@@ -847,26 +863,32 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
         aSum += d * (other.w * invR3);
         if (j != lid) {
           rhoSum += other.w / r2;
+          if (u.relativisticGR != 0u && other.w > 0.0) {
+            let vj = sVel[j];
+            let vj2 = dot(vj, vj);
+            let vivj = dot(myVel, vj);
+            let rx = -d;
+            let rDotVj = dot(rx, vj) * invR;
+            let radI =
+              (4.0 * u.gConst * other.w + 5.0 * u.gConst * myMass) * invR -
+              vi2 -
+              2.0 * vj2 +
+              4.0 * vivj +
+              1.5 * rDotVj * rDotVj;
+            let velI = dot(rx, 4.0 * myVel - 3.0 * vj);
+            let facI = other.w * invR3 * u.invC2;
+            var gr = facI * (radI * rx + velI * (myVel - vj));
+            let grMag = length(gr);
+            let maxGr = 0.35 * ((u.gConst * other.w) / r2);
+            if (grMag > maxGr && grMag > 0.0) {
+              gr *= maxGr / grMag;
+            }
+            aSum += gr;
+          }
         }
       }
-      if (u.dmWeight > 0.0 || u.coreAnchorWeight > 0.0) {
-        let r2 = dot(myPos, myPos);
-        var factor = 0.0;
-        if (u.dmWeight > 0.0 && u.darkMatterRatio > 0.0) {
-          let epsDm = 0.25 * (u.radiusPhys / 32.0);
-          let aDm = 0.72 * u.radiusPhys;
-          let r = sqrt(r2 + epsDm * epsDm);
-          let denom = r + aDm;
-          let gmDm = u.gConst * u.dmWeight * u.darkMatterRatio * u.totalBaryonMass;
-          factor += -gmDm / (denom * denom * r);
-        }
-        if (u.coreAnchorWeight > 0.0) {
-          let epsCore = 1.2 * (u.radiusPhys / 32.0);
-          let rCore2 = r2 + epsCore * epsCore;
-          let gmCore = u.gConst * u.coreAnchorWeight * 0.025 * u.totalBaryonMass;
-          factor += -gmCore / (rCore2 * sqrt(rCore2));
-        }
-        aSum += myPos * factor;
+      if (u.haloCount > 0u) {
+        aSum += evalHalosForce(u, myPos);
       }
       sAcc[lid] = aSum;
       sVel[lid] = sVel[lid] + halfSub * aSum;
@@ -1220,11 +1242,24 @@ ${SIM_UNIFORMS_WGSL}
 @group(0) @binding(3) var<storage, read> hashHead: array<u32>;
 @group(0) @binding(4) var<storage, read> hashNext: array<u32>;
 @group(0) @binding(5) var<storage, read_write> mergeParent: array<u32>;
+@group(0) @binding(6) var<storage, read> velRho: array<vec4<f32>>;
 
 fn beatsPartner(idxA: u32, mA: f32, bhA: bool, idxB: u32, mB: f32, bhB: bool) -> bool {
   if (bhA != bhB) { return bhA; }
   if (abs(mA - mB) > 1e-12 * max(mA, mB)) { return mA > mB; }
   return idxA < idxB;
+}
+
+fn sweptHit(d: vec3<f32>, dv: vec3<f32>, rMergeSq: f32, dt: f32) -> bool {
+  let r2 = dot(d, d);
+  if (r2 <= rMergeSq) { return true; }
+  if (dt <= 0.0) { return false; }
+  let rv = dot(d, dv);
+  if (rv <= 0.0) { return false; }
+  let v2 = dot(dv, dv);
+  if (v2 <= 1e-24) { return false; }
+  let tau = min(dt, rv / v2);
+  return r2 - 2.0 * tau * rv + tau * tau * v2 <= rMergeSq;
 }
 
 @compute @workgroup_size(256)
@@ -1234,6 +1269,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let pmI = posMass[i];
   if (pmI.w <= 0.0) { return; }
+  let vI = velRho[i].xyz;
 
   let rMergeSq = u.mergeRadius * u.mergeRadius;
   let bhI = u32(round(meta[i].x)) == 3u;
@@ -1248,7 +1284,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let pmJ = posMass[j];
       if (pmJ.w <= 0.0) { continue; }
       let d = pmJ.xyz - pmI.xyz;
-      if (dot(d, d) <= rMergeSq) {
+      let dv = velRho[j].xyz - vI;
+      if (sweptHit(d, dv, rMergeSq, u.dt)) {
         let bhJ = u32(round(meta[j].x)) == 3u;
         if (beatsPartner(j, pmJ.w, bhJ, bestIdx, bestMass, bestBH)) {
           bestIdx = j;
@@ -1294,7 +1331,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let pmJ = posMass[j];
             if (pmJ.w > 0.0) {
               let d = pmJ.xyz - pmI.xyz;
-              if (dot(d, d) <= rMergeSq) {
+              let dv = velRho[j].xyz - vI;
+              if (sweptHit(d, dv, rMergeSq, u.dt)) {
                 let bhJ = u32(round(meta[j].x)) == 3u;
                 if (beatsPartner(j, pmJ.w, bhJ, bestIdx, bestMass, bestBH)) {
                   bestIdx = j;

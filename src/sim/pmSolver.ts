@@ -6,6 +6,77 @@ export const G_ASTRO = 0.044985;
 /** Conversion factor: 1 kpc / Myr in km / s */
 export const KPC_MYR_TO_KMS = 977.7922;
 
+function erfApprox(x: number): number {
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const poly =
+    t *
+    (0.254829592 +
+      t *
+        (-0.284496736 +
+          t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  const res = 1 - poly * Math.exp(-ax * ax);
+  return x < 0 ? -res : res;
+}
+
+/**
+ * Builds the FFT-domain real-space minimum-image Gaussian-softened Coulomb Green's
+ * function -(G/r) * erf(r / (sqrt(2) * sigma)) on an (nx x ny x nz) mesh.
+ * Eliminates infinite periodic image sums inside the galaxy region at zero per-step cost
+ * and matches the P3M complementary erfc(u) short-range split cleanly.
+ */
+export function buildTruncatedGreenKernel(
+  nx: number,
+  ny: number,
+  nz: number,
+  cloudRadius: number,
+  gConst = G_ASTRO,
+  fft?: FFT3D,
+  out?: Float32Array<ArrayBuffer>
+): Float32Array<ArrayBuffer> {
+  const halfX = 2.4 * cloudRadius;
+  const halfY = 2.4 * cloudRadius;
+  const halfZ = 1.6 * cloudRadius;
+  const dx = (2 * halfX) / nx;
+  const dy = (2 * halfY) / ny;
+  const dz = (2 * halfZ) / nz;
+  const sigmaSoft = 0.65 * dx;
+  const invSqrt2Sigma = 1 / Math.max(1e-9, Math.SQRT2 * sigmaSoft);
+  const phiZero = -gConst * Math.sqrt(2 / Math.PI) / Math.max(1e-9, sigmaSoft);
+
+  const size = nx * ny * nz;
+  const gRe = out ?? new Float32Array(size);
+  const gIm = new Float32Array(size);
+
+  for (let i = 0; i < nx; i++) {
+    const ix = i <= nx >> 1 ? i : i - nx;
+    const rx = ix * dx;
+    const rx2 = rx * rx;
+    for (let j = 0; j < ny; j++) {
+      const iy = j <= ny >> 1 ? j : j - ny;
+      const ry = iy * dy;
+      const rxy2 = rx2 + ry * ry;
+      const rowBase = (i * ny + j) * nz;
+      for (let k = 0; k < nz; k++) {
+        const iz = k <= nz >> 1 ? k : k - nz;
+        const rz = iz * dz;
+        const r2 = rxy2 + rz * rz;
+        if (r2 === 0) {
+          gRe[rowBase + k] = phiZero;
+        } else {
+          const r = Math.sqrt(r2);
+          gRe[rowBase + k] = -(gConst / r) * erfApprox(r * invSqrt2Sigma);
+        }
+      }
+    }
+  }
+
+  const transform = fft ?? new FFT3D(nx, ny, nz);
+  transform.forward(gRe, gIm);
+  gRe[0] = 0;
+  return gRe;
+}
+
 /**
  * 3D Particle-Mesh (PM) Poisson self-gravity solver using Cloud-in-Cell (CIC)
  * trilinear mass assignment and a softened Fourier-space Green's function.
@@ -19,10 +90,8 @@ export class ParticleMeshSolver {
   private readonly fft: FFT3D;
   private readonly re: Float32Array;
   private readonly im: Float32Array;
-  private readonly rhoGrid: Float32Array;
-  private readonly gxGrid: Float32Array;
-  private readonly gyGrid: Float32Array;
-  private readonly gzGrid: Float32Array;
+  /** Interleaved [gx, gy, gz, rho] grid for single-cache-line CIC gather */
+  private readonly fieldGrid: Float32Array;
   private readonly greenK: Float32Array;
 
   private halfX = 1;
@@ -42,10 +111,7 @@ export class ParticleMeshSolver {
     this.fft = new FFT3D(nx, ny, nz);
     this.re = new Float32Array(this.size);
     this.im = new Float32Array(this.size);
-    this.rhoGrid = new Float32Array(this.size);
-    this.gxGrid = new Float32Array(this.size);
-    this.gyGrid = new Float32Array(this.size);
-    this.gzGrid = new Float32Array(this.size);
+    this.fieldGrid = new Float32Array(this.size * 4);
     this.greenK = new Float32Array(this.size);
 
     this.configureBox(cloudRadius, gConst);
@@ -65,40 +131,15 @@ export class ParticleMeshSolver {
     this.dy = ly / this.ny;
     this.dz = lz / this.nz;
 
-    const cellVol = this.dx * this.dy * this.dz;
-    const sigmaSoft = 0.65 * this.dx;
-    const kSoft2 = (0.35 / this.halfX) ** 2;
-
-    const { nx, ny, nz } = this;
-    const dkx = (2 * Math.PI) / lx;
-    const dky = (2 * Math.PI) / ly;
-    const dkz = (2 * Math.PI) / lz;
-
-    for (let i = 0; i < nx; i++) {
-      const ix = i <= nx >> 1 ? i : i - nx;
-      const kx = ix * dkx;
-      const kx2 = kx * kx;
-      for (let j = 0; j < ny; j++) {
-        const iy = j <= ny >> 1 ? j : j - ny;
-        const ky = iy * dky;
-        const kxy2 = kx2 + ky * ky;
-        const rowBase = (i * ny + j) * nz;
-        for (let k = 0; k < nz; k++) {
-          const iz = k <= nz >> 1 ? k : k - nz;
-          const kz = iz * dkz;
-          const k2 = kxy2 + kz * kz;
-          const idx = rowBase + k;
-          if (k2 === 0) {
-            this.greenK[idx] = 0;
-          } else {
-            this.greenK[idx] =
-              ((-4 * Math.PI * this.gConst) / cellVol) *
-              Math.exp(-0.5 * k2 * sigmaSoft * sigmaSoft) /
-              (k2 + kSoft2);
-          }
-        }
-      }
-    }
+    buildTruncatedGreenKernel(
+      this.nx,
+      this.ny,
+      this.nz,
+      cloudRadius,
+      this.gConst,
+      this.fft,
+      this.greenK as Float32Array<ArrayBuffer>
+    );
   }
 
   /**
@@ -119,10 +160,7 @@ export class ParticleMeshSolver {
       nz,
       re,
       im,
-      rhoGrid,
-      gxGrid,
-      gyGrid,
-      gzGrid,
+      fieldGrid,
       greenK,
       halfX,
       halfY,
@@ -188,7 +226,7 @@ export class ParticleMeshSolver {
     // Save raw mass per cell for density lookup
     const invCellVol = invDx * invDy * invDz;
     for (let i = 0; i < this.size; i++) {
-      rhoGrid[i] = re[i] * invCellVol;
+      fieldGrid[i * 4 + 3] = re[i] * invCellVol;
     }
 
     // 2. Forward 3D FFT
@@ -204,31 +242,52 @@ export class ParticleMeshSolver {
     // 4. Inverse 3D FFT -> re now holds gravitational potential Phi
     this.fft.inverse(re, im);
 
-    // 5. Centered finite-difference gravitational force field (-grad Phi)
-    const inv2Dx = -0.5 * invDx;
-    const inv2Dy = -0.5 * invDy;
-    const inv2Dz = -0.5 * invDz;
+    // 5. 4th-order centered finite-difference gravitational force field (-grad Phi)
+    const inv12Dx = -invDx / 12;
+    const inv12Dy = -invDy / 12;
+    const inv12Dz = -invDz / 12;
     const nxMask = nx - 1;
     const nyMask = ny - 1;
     const nzMask = nz - 1;
 
     for (let i = 0; i < nx; i++) {
+      const im2 = ((i - 2) & nxMask) * strideX;
       const im1 = ((i - 1) & nxMask) * strideX;
       const ip1 = ((i + 1) & nxMask) * strideX;
+      const ip2 = ((i + 2) & nxMask) * strideX;
       const i0 = i * strideX;
       for (let j = 0; j < ny; j++) {
+        const jm2 = ((j - 2) & nyMask) * nz;
         const jm1 = ((j - 1) & nyMask) * nz;
         const jp1 = ((j + 1) & nyMask) * nz;
+        const jp2 = ((j + 2) & nyMask) * nz;
         const j0 = j * nz;
         const row = i0 + j0;
         for (let k = 0; k < nz; k++) {
+          const km2 = (k - 2) & nzMask;
           const km1 = (k - 1) & nzMask;
           const kp1 = (k + 1) & nzMask;
-          const idx = row + k;
+          const kp2 = (k + 2) & nzMask;
+          const f4 = (row + k) << 2;
 
-          gxGrid[idx] = (re[ip1 + j0 + k] - re[im1 + j0 + k]) * inv2Dx;
-          gyGrid[idx] = (re[i0 + jp1 + k] - re[i0 + jm1 + k]) * inv2Dy;
-          gzGrid[idx] = (re[row + kp1] - re[row + km1]) * inv2Dz;
+          fieldGrid[f4] =
+            (-re[ip2 + j0 + k] +
+              8 * re[ip1 + j0 + k] -
+              8 * re[im1 + j0 + k] +
+              re[im2 + j0 + k]) *
+            inv12Dx;
+          fieldGrid[f4 + 1] =
+            (-re[i0 + jp2 + k] +
+              8 * re[i0 + jp1 + k] -
+              8 * re[i0 + jm1 + k] +
+              re[i0 + jm2 + k]) *
+            inv12Dy;
+          fieldGrid[f4 + 2] =
+            (-re[row + kp2] +
+              8 * re[row + kp1] -
+              8 * re[row + km1] +
+              re[row + km2]) *
+            inv12Dz;
         }
       }
     }
@@ -236,6 +295,8 @@ export class ParticleMeshSolver {
     // 6. CIC gather of force & local density onto particles
     const epsOut2 = (0.15 * halfX) ** 2;
     const gmBaryon = this.gConst * totalBaryonMass;
+    const strideX4 = strideX << 2;
+    const nz4 = nz << 2;
 
     for (let p = 0; p < count; p++) {
       const p3 = p * 3;
@@ -284,55 +345,54 @@ export class ParticleMeshSolver {
       const w110 = fx * fy * tz;
       const w111 = fx * fy * fz;
 
-      const b = (ix * ny + iy) * nz + iz;
-      const i000 = b;
-      const i001 = b + 1;
-      const i010 = b + nz;
-      const i011 = b + nz + 1;
-      const i100 = b + strideX;
-      const i101 = b + strideX + 1;
-      const i110 = b + strideX + nz;
-      const i111 = b + strideX + nz + 1;
+      const i000 = ((ix * ny + iy) * nz + iz) << 2;
+      const i001 = i000 + 4;
+      const i010 = i000 + nz4;
+      const i011 = i010 + 4;
+      const i100 = i000 + strideX4;
+      const i101 = i100 + 4;
+      const i110 = i100 + nz4;
+      const i111 = i110 + 4;
 
       accOut[p3] =
-        gxGrid[i000] * w000 +
-        gxGrid[i001] * w001 +
-        gxGrid[i010] * w010 +
-        gxGrid[i011] * w011 +
-        gxGrid[i100] * w100 +
-        gxGrid[i101] * w101 +
-        gxGrid[i110] * w110 +
-        gxGrid[i111] * w111;
+        fieldGrid[i000] * w000 +
+        fieldGrid[i001] * w001 +
+        fieldGrid[i010] * w010 +
+        fieldGrid[i011] * w011 +
+        fieldGrid[i100] * w100 +
+        fieldGrid[i101] * w101 +
+        fieldGrid[i110] * w110 +
+        fieldGrid[i111] * w111;
 
       accOut[p3 + 1] =
-        gyGrid[i000] * w000 +
-        gyGrid[i001] * w001 +
-        gyGrid[i010] * w010 +
-        gyGrid[i011] * w011 +
-        gyGrid[i100] * w100 +
-        gyGrid[i101] * w101 +
-        gyGrid[i110] * w110 +
-        gyGrid[i111] * w111;
+        fieldGrid[i000 + 1] * w000 +
+        fieldGrid[i001 + 1] * w001 +
+        fieldGrid[i010 + 1] * w010 +
+        fieldGrid[i011 + 1] * w011 +
+        fieldGrid[i100 + 1] * w100 +
+        fieldGrid[i101 + 1] * w101 +
+        fieldGrid[i110 + 1] * w110 +
+        fieldGrid[i111 + 1] * w111;
 
       accOut[p3 + 2] =
-        gzGrid[i000] * w000 +
-        gzGrid[i001] * w001 +
-        gzGrid[i010] * w010 +
-        gzGrid[i011] * w011 +
-        gzGrid[i100] * w100 +
-        gzGrid[i101] * w101 +
-        gzGrid[i110] * w110 +
-        gzGrid[i111] * w111;
+        fieldGrid[i000 + 2] * w000 +
+        fieldGrid[i001 + 2] * w001 +
+        fieldGrid[i010 + 2] * w010 +
+        fieldGrid[i011 + 2] * w011 +
+        fieldGrid[i100 + 2] * w100 +
+        fieldGrid[i101 + 2] * w101 +
+        fieldGrid[i110 + 2] * w110 +
+        fieldGrid[i111 + 2] * w111;
 
       rhoOut[p] =
-        rhoGrid[i000] * w000 +
-        rhoGrid[i001] * w001 +
-        rhoGrid[i010] * w010 +
-        rhoGrid[i011] * w011 +
-        rhoGrid[i100] * w100 +
-        rhoGrid[i101] * w101 +
-        rhoGrid[i110] * w110 +
-        rhoGrid[i111] * w111;
+        fieldGrid[i000 + 3] * w000 +
+        fieldGrid[i001 + 3] * w001 +
+        fieldGrid[i010 + 3] * w010 +
+        fieldGrid[i011 + 3] * w011 +
+        fieldGrid[i100 + 3] * w100 +
+        fieldGrid[i101 + 3] * w101 +
+        fieldGrid[i110 + 3] * w110 +
+        fieldGrid[i111 + 3] * w111;
     }
   }
 
@@ -351,10 +411,7 @@ export class ParticleMeshSolver {
       nx,
       ny,
       nz,
-      rhoGrid,
-      gxGrid,
-      gyGrid,
-      gzGrid,
+      fieldGrid,
       halfX,
       halfY,
       halfZ,
@@ -406,56 +463,56 @@ export class ParticleMeshSolver {
     const w110 = fx * fy * tz;
     const w111 = fx * fy * fz;
 
-    const strideX = ny * nz;
-    const b = (ix * ny + iy) * nz + iz;
-    const i000 = b;
-    const i001 = b + 1;
-    const i010 = b + nz;
-    const i011 = b + nz + 1;
-    const i100 = b + strideX;
-    const i101 = b + strideX + 1;
-    const i110 = b + strideX + nz;
-    const i111 = b + strideX + nz + 1;
+    const strideX4 = (ny * nz) << 2;
+    const nz4 = nz << 2;
+    const i000 = ((ix * ny + iy) * nz + iz) << 2;
+    const i001 = i000 + 4;
+    const i010 = i000 + nz4;
+    const i011 = i010 + 4;
+    const i100 = i000 + strideX4;
+    const i101 = i100 + 4;
+    const i110 = i100 + nz4;
+    const i111 = i110 + 4;
 
     outAcc[0] =
-      gxGrid[i000] * w000 +
-      gxGrid[i001] * w001 +
-      gxGrid[i010] * w010 +
-      gxGrid[i011] * w011 +
-      gxGrid[i100] * w100 +
-      gxGrid[i101] * w101 +
-      gxGrid[i110] * w110 +
-      gxGrid[i111] * w111;
+      fieldGrid[i000] * w000 +
+      fieldGrid[i001] * w001 +
+      fieldGrid[i010] * w010 +
+      fieldGrid[i011] * w011 +
+      fieldGrid[i100] * w100 +
+      fieldGrid[i101] * w101 +
+      fieldGrid[i110] * w110 +
+      fieldGrid[i111] * w111;
 
     outAcc[1] =
-      gyGrid[i000] * w000 +
-      gyGrid[i001] * w001 +
-      gyGrid[i010] * w010 +
-      gyGrid[i011] * w011 +
-      gyGrid[i100] * w100 +
-      gyGrid[i101] * w101 +
-      gyGrid[i110] * w110 +
-      gyGrid[i111] * w111;
+      fieldGrid[i000 + 1] * w000 +
+      fieldGrid[i001 + 1] * w001 +
+      fieldGrid[i010 + 1] * w010 +
+      fieldGrid[i011 + 1] * w011 +
+      fieldGrid[i100 + 1] * w100 +
+      fieldGrid[i101 + 1] * w101 +
+      fieldGrid[i110 + 1] * w110 +
+      fieldGrid[i111 + 1] * w111;
 
     outAcc[2] =
-      gzGrid[i000] * w000 +
-      gzGrid[i001] * w001 +
-      gzGrid[i010] * w010 +
-      gzGrid[i011] * w011 +
-      gzGrid[i100] * w100 +
-      gzGrid[i101] * w101 +
-      gzGrid[i110] * w110 +
-      gzGrid[i111] * w111;
+      fieldGrid[i000 + 2] * w000 +
+      fieldGrid[i001 + 2] * w001 +
+      fieldGrid[i010 + 2] * w010 +
+      fieldGrid[i011 + 2] * w011 +
+      fieldGrid[i100 + 2] * w100 +
+      fieldGrid[i101 + 2] * w101 +
+      fieldGrid[i110 + 2] * w110 +
+      fieldGrid[i111 + 2] * w111;
 
     return (
-      rhoGrid[i000] * w000 +
-      rhoGrid[i001] * w001 +
-      rhoGrid[i010] * w010 +
-      rhoGrid[i011] * w011 +
-      rhoGrid[i100] * w100 +
-      rhoGrid[i101] * w101 +
-      rhoGrid[i110] * w110 +
-      rhoGrid[i111] * w111
+      fieldGrid[i000 + 3] * w000 +
+      fieldGrid[i001 + 3] * w001 +
+      fieldGrid[i010 + 3] * w010 +
+      fieldGrid[i011 + 3] * w011 +
+      fieldGrid[i100 + 3] * w100 +
+      fieldGrid[i101 + 3] * w101 +
+      fieldGrid[i110 + 3] * w110 +
+      fieldGrid[i111 + 3] * w111
     );
   }
 }

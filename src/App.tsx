@@ -17,7 +17,9 @@ import {
   MAX_RENDER_TRAIL_SEGMENTS,
   TRAIL_MAX_BODIES,
 } from './sim/galaxySim';
+import { SimWorkerClient } from './sim/simWorkerClient';
 import { computeFrameSubstepCeiling } from './sim/scaleRegime';
+import { RollingRateCounter } from './sim/telemetry';
 import {
   CameraPreset,
   SelectedBodyInfo,
@@ -89,6 +91,7 @@ const SPAWN_OBJECT_OPTIONS: {
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const gpuEngineRef = useRef<WebGPUSimulationEngine | null>(null);
+  const simWorkerRef = useRef<SimWorkerClient | null>(null);
   const simRef = useRef<GalaxySimulation | null>(null);
   const cameraRef = useRef<OrbitCamera | null>(null);
   const rendererRef = useRef<GalaxyRenderer | null>(null);
@@ -175,6 +178,10 @@ export function App() {
 
   const handleClearSelection = useCallback(() => {
     gpuEngineRef.current?.selectBody(null);
+    simWorkerRef.current?.clearSelection(
+      visualRef.current,
+      cameraRef.current?.forwardDir ?? [0, 0, -1]
+    );
     simRef.current?.selectBody(null);
     cameraRef.current?.setLockedTarget(null);
     setSelectedBody(null);
@@ -199,6 +206,24 @@ export function App() {
 
         setActiveConfig({ ...nextCfg });
         setStats(gpu.getLatestStats(60));
+        return;
+      }
+
+      const simW = simWorkerRef.current;
+      if (simW) {
+        const prevRadius = simW.regime.radiusPhys;
+        simW.reset(
+          nextCfg,
+          visualRef.current,
+          cameraRef.current?.forwardDir ?? [0, 0, -1]
+        );
+        if (
+          reframeCamera &&
+          Math.abs(simW.regime.radiusPhys - prevRadius) > 0.05
+        ) {
+          cameraRef.current?.setPreset('oblique', simW.regime.radiusPhys);
+        }
+        setActiveConfig({ ...nextCfg });
         return;
       }
 
@@ -294,8 +319,8 @@ export function App() {
       setDraftConfig(merged);
       applyConfigAndReset(merged, false);
       const radiusPhys =
-        (gpuEngineRef.current ?? simRef.current)?.regime.radiusPhys ??
-        merged.cloudRadius;
+        (gpuEngineRef.current ?? simWorkerRef.current ?? simRef.current)?.regime
+          .radiusPhys ?? merged.cloudRadius;
       cameraRef.current?.setPreset('oblique', radiusPhys);
     },
     [applyConfigAndReset]
@@ -315,6 +340,18 @@ export function App() {
           setSelectedBody(info);
         });
       }
+      return;
+    }
+
+    const simW = simWorkerRef.current;
+    if (simW) {
+      setPlaying(false);
+      simW.stepOnce(
+        timeStepScaleRef.current,
+        60,
+        visualRef.current,
+        cameraRef.current?.forwardDir ?? [0, 0, -1]
+      );
       return;
     }
 
@@ -344,6 +381,10 @@ export function App() {
         const enabled = Boolean(value);
         if (simRef.current) simRef.current.shortRangeP3M = enabled;
         if (gpuEngineRef.current) gpuEngineRef.current.shortRangeP3M = enabled;
+      } else if (key === 'relativisticGR') {
+        const enabled = Boolean(value);
+        if (simRef.current) simRef.current.relativisticGR = enabled;
+        if (gpuEngineRef.current) gpuEngineRef.current.relativisticGR = enabled;
       } else if (key === 'corotatingFrame') {
         const enabled = Boolean(value);
         if (simRef.current) simRef.current.corotatingFrame = enabled;
@@ -361,6 +402,14 @@ export function App() {
         simRef.current?.setTrailDurationFrac(frac);
         gpuEngineRef.current?.setTrailDurationFrac(frac);
       }
+      if (simWorkerRef.current) {
+        const nextVisual = { ...visualRef.current, [key]: value };
+        simWorkerRef.current.updateVisualProps(
+          { [key]: value },
+          nextVisual,
+          cameraRef.current?.forwardDir ?? [0, 0, -1]
+        );
+      }
       setVisualConfig((prev) => ({ ...prev, [key]: value }));
     },
     []
@@ -368,7 +417,8 @@ export function App() {
 
   const handleSelectCameraPreset = useCallback((preset: CameraPreset) => {
     const radiusPhys =
-      (gpuEngineRef.current ?? simRef.current)?.regime.radiusPhys ?? 32;
+      (gpuEngineRef.current ?? simWorkerRef.current ?? simRef.current)?.regime
+        .radiusPhys ?? 32;
     cameraRef.current?.setPreset(preset, radiusPhys);
   }, []);
 
@@ -397,6 +447,7 @@ export function App() {
         gpuEngineRef.current = gpu;
         gpu.setTrailDurationFrac(visualRef.current.trailDurationFrac);
         gpu.shortRangeP3M = visualRef.current.shortRangeP3M;
+        gpu.relativisticGR = visualRef.current.relativisticGR;
         gpu.mergersEnabled = visualRef.current.mergersEnabled;
         gpu.mergeRadiusKpc = visualRef.current.mergeRadiusKpc;
         setHdrActive(gpu.isHdrActive());
@@ -406,7 +457,7 @@ export function App() {
         let lastTime = performance.now();
         let lastStatsPoll = lastTime;
         let lastUiPush = lastTime;
-        let fpsSmoothed = 60;
+        const renderRate = new RollingRateCounter(60);
         let adaptivePmBudget = 2;
         let adaptiveDirectBudget = 6;
 
@@ -417,7 +468,7 @@ export function App() {
             Math.max(0.001, (now - lastTime) / 1000)
           );
           lastTime = now;
-          fpsSmoothed = fpsSmoothed * 0.9 + (1 / dtSec) * 0.1;
+          const renderFps = renderRate.tick(now, 400);
 
           const directCap = computeFrameSubstepCeiling(
             'direct',
@@ -500,10 +551,10 @@ export function App() {
 
           if (now - lastStatsPoll > 150) {
             lastStatsPoll = now;
-            gpu.pollStats(fpsSmoothed, setStats);
+            gpu.pollStats(renderFps, setStats);
           } else if (now - lastUiPush > 85) {
             lastUiPush = now;
-            setStats(gpu.getLatestStats(fpsSmoothed));
+            setStats(gpu.getLatestStats(renderFps));
             if (gpu.selectedBodyIdx !== null) {
               setSelectedBody(gpu.getSelectedBodyInfo());
             }
@@ -516,16 +567,7 @@ export function App() {
         return;
       }
 
-      // Automatic WebGL2 + CPU Fallback
-      const sim = new GalaxySimulation(DEFAULT_SIM_CONFIG);
-      simRef.current = sim;
-      sim.setTrailDurationFrac(visualRef.current.trailDurationFrac);
-      sim.shortRangeP3M = visualRef.current.shortRangeP3M;
-      sim.corotatingFrame = visualRef.current.corotatingFrame;
-      sim.mergersEnabled = visualRef.current.mergersEnabled;
-      sim.mergeRadiusKpc = visualRef.current.mergeRadiusKpc;
-      camera.setPreset('oblique', sim.regime.radiusPhys);
-
+      // Automatic WebGL2 + Dedicated Worker Physics (or synchronous CPU fallback)
       let renderer: GalaxyRenderer;
       try {
         renderer = new GalaxyRenderer(canvas);
@@ -540,11 +582,157 @@ export function App() {
         return;
       }
 
+      if (typeof Worker !== 'undefined') {
+        const simW = new SimWorkerClient(
+          DEFAULT_SIM_CONFIG,
+          visualRef.current,
+          camera.forwardDir
+        );
+        simWorkerRef.current = simW;
+        camera.setPreset('oblique', simW.regime.radiusPhys);
+
+        let lastTime = performance.now();
+        let lastStatsTime = lastTime;
+        let lastHudRatePush = lastTime;
+        let wasPlaying = playingRef.current;
+        const renderRate = new RollingRateCounter(60);
+
+        simW.onStats = (nextStats) => {
+          if (cancelled) return;
+          const nowMs = performance.now();
+          const liveRenderFps = renderRate.peek(nowMs);
+          const liveSimFps = playingRef.current ? simW.getSimFps(nowMs) : 0;
+          setStats({
+            ...nextStats,
+            fps: liveRenderFps,
+            simFps:
+              playingRef.current && liveSimFps > 0 ? liveSimFps : undefined,
+          });
+          if (simW.selectedBodyIdx !== null) {
+            setSelectedBody(simW.latestSelectedBody);
+          }
+        };
+        simW.onSelectedBody = (info) => {
+          if (!cancelled && info) {
+            camera.setLockedTarget(info.worldPos);
+          }
+        };
+
+        const tickWebGL2Worker = (now: number) => {
+          if (cancelled) return;
+          const dtSec = Math.min(
+            0.08,
+            Math.max(0.001, (now - lastTime) / 1000)
+          );
+          lastTime = now;
+          const renderFps = renderRate.tick(now, 400);
+
+          const isPlaying = playingRef.current;
+          if (isPlaying !== wasPlaying) {
+            wasPlaying = isPlaying;
+            simW.resetSimRate(now);
+            if (!isPlaying) {
+              setStats((prev) => ({
+                ...prev,
+                fps: renderFps,
+                simFps: undefined,
+              }));
+            }
+          }
+
+          const vis = visualRef.current;
+          const selNow = simW.latestSelectedBody;
+          if (selNow) {
+            camera.setLockedTarget(selNow.worldPos);
+          }
+
+          const { aspect } = renderer.resize();
+          camera.update(dtSec, vis.autoOrbit, aspect);
+
+          const retEl = reticleRef.current;
+          if (retEl) {
+            const proj = selNow
+              ? camera.worldToScreen(
+                  selNow.worldPos[0],
+                  selNow.worldPos[1],
+                  selNow.worldPos[2],
+                  { width: canvas.clientWidth, height: canvas.clientHeight }
+                )
+              : null;
+            if (proj) {
+              retEl.style.opacity = '1';
+              retEl.style.transform = `translate3d(${proj.x}px, ${proj.y}px, 0) translate(-50%, -50%)`;
+            } else {
+              retEl.style.opacity = '0';
+            }
+          }
+
+          const flashes = simW.consumeFlashes();
+          if (flashes.length > 0) {
+            renderer.triggerMergerFlashes(flashes);
+          }
+
+          if (simW.renderBuf) {
+            renderer.render(
+              simW.renderBuf,
+              simW.count,
+              camera.viewProj,
+              vis,
+              simW.regime.radiusPhys,
+              simW.trailBuf ?? undefined,
+              simW.trailVertCount,
+              simW.pendingParticlesUpload,
+              simW.pendingTrailsUpload
+            );
+            simW.pendingParticlesUpload = false;
+            simW.pendingTrailsUpload = false;
+          }
+
+          const wantStats = isPlaying && now - lastStatsTime > 85;
+          const dispatched = simW.requestTick(
+            isPlaying,
+            timeStepScaleRef.current,
+            renderFps,
+            vis,
+            camera.forwardDir,
+            wantStats
+          );
+          if (dispatched && wantStats) {
+            lastStatsTime = now;
+          }
+
+          if (now - lastHudRatePush > 250) {
+            lastHudRatePush = now;
+            const liveSimFps = isPlaying ? simW.getSimFps(now) : 0;
+            setStats((prev) => ({
+              ...prev,
+              fps: renderFps,
+              simFps: isPlaying && liveSimFps > 0 ? liveSimFps : undefined,
+            }));
+          }
+
+          rafId = requestAnimationFrame(tickWebGL2Worker);
+        };
+
+        rafId = requestAnimationFrame(tickWebGL2Worker);
+        return;
+      }
+
+      const sim = new GalaxySimulation(DEFAULT_SIM_CONFIG);
+      simRef.current = sim;
+      sim.setTrailDurationFrac(visualRef.current.trailDurationFrac);
+      sim.shortRangeP3M = visualRef.current.shortRangeP3M;
+      sim.relativisticGR = visualRef.current.relativisticGR;
+      sim.corotatingFrame = visualRef.current.corotatingFrame;
+      sim.mergersEnabled = visualRef.current.mergersEnabled;
+      sim.mergeRadiusKpc = visualRef.current.mergeRadiusKpc;
+      camera.setPreset('oblique', sim.regime.radiusPhys);
+
       setStats(sim.getStats(60));
 
       let lastTime = performance.now();
       let lastStatsTime = lastTime;
-      let fpsSmoothed = 60;
+      const renderRate = new RollingRateCounter(60);
       let mergeFrameTick = 0;
 
       const tickWebGL2 = (now: number) => {
@@ -554,9 +742,7 @@ export function App() {
           Math.max(0.001, (now - lastTime) / 1000)
         );
         lastTime = now;
-
-        const instantFps = 1 / dtSec;
-        fpsSmoothed = fpsSmoothed * 0.9 + instantFps * 0.1;
+        const renderFps = renderRate.tick(now, 400);
 
         if (playingRef.current) {
           sim.adaptiveTimestep = visualRef.current.adaptiveTimestep;
@@ -642,7 +828,7 @@ export function App() {
 
         if (now - lastStatsTime > 85) {
           lastStatsTime = now;
-          setStats(sim.getStats(fpsSmoothed));
+          setStats(sim.getStats(renderFps));
           if (sim.selectedBodyIdx !== null) {
             setSelectedBody(sim.getSelectedBodyInfo());
           }
@@ -661,6 +847,8 @@ export function App() {
       cancelAnimationFrame(rafId);
       gpuEngineRef.current?.dispose();
       gpuEngineRef.current = null;
+      simWorkerRef.current?.dispose();
+      simWorkerRef.current = null;
       rendererRef.current?.dispose();
       rendererRef.current = null;
     };
@@ -687,7 +875,8 @@ export function App() {
 
       if (addStarModeRef.current && e.button === 0) {
         const cam = cameraRef.current;
-        const engine = gpuEngineRef.current ?? simRef.current;
+        const engine =
+          gpuEngineRef.current ?? simWorkerRef.current ?? simRef.current;
         if (!cam || !engine) return;
         const rect = canvas.getBoundingClientRect();
         const startWorld = cam.screenToWorldOnPlane(e.clientX, e.clientY, rect);
@@ -750,7 +939,8 @@ export function App() {
     const onPointerMove = (e: PointerEvent) => {
       if (dragLaunchRef.current) {
         const cam = cameraRef.current;
-        const engine = gpuEngineRef.current ?? simRef.current;
+        const engine =
+          gpuEngineRef.current ?? simWorkerRef.current ?? simRef.current;
         if (!cam || !engine) return;
         const rect = canvas.getBoundingClientRect();
         const currWorld = cam.screenToWorldOnPlane(e.clientX, e.clientY, rect);
@@ -871,6 +1061,38 @@ export function App() {
             );
           }
           setStats((prev) => gpu.getLatestStats(prev.fps));
+        } else if (simWorkerRef.current) {
+          const simW = simWorkerRef.current;
+          const camDir = cameraRef.current?.forwardDir ?? ([0, 0, -1] as [number, number, number]);
+          if (opt.kind === 'cluster') {
+            simW.addStarCluster(
+              launch.startWorld[0],
+              launch.startWorld[1],
+              launch.startWorld[2],
+              launch.vx,
+              launch.vy,
+              launch.vz,
+              120,
+              opt.mult,
+              60,
+              visualRef.current,
+              camDir
+            );
+          } else {
+            simW.addStar(
+              launch.startWorld[0],
+              launch.startWorld[1],
+              launch.startWorld[2],
+              launch.vx,
+              launch.vy,
+              launch.vz,
+              opt.mult,
+              opt.kind === 'black-hole',
+              60,
+              visualRef.current,
+              camDir
+            );
+          }
         } else if (simRef.current) {
           const sim = simRef.current;
           if (opt.kind === 'cluster') {
@@ -933,6 +1155,27 @@ export function App() {
                 });
               } else if (gpu.selectedBodyIdx !== null) {
                 gpu.selectBody(null);
+                cameraRef.current?.setLockedTarget(null);
+                setSelectedBody(null);
+              }
+            });
+        } else if (simWorkerRef.current) {
+          const simW = simWorkerRef.current;
+          void simW
+            .pickBodyAtScreen(
+              e.clientX,
+              e.clientY,
+              rect,
+              cam.viewProj,
+              22,
+              visualRef.current,
+              cam.forwardDir
+            )
+            .then(({ pickedIdx, selectedBody: info }) => {
+              if (pickedIdx !== null && info) {
+                cameraRef.current?.setLockedTarget(info.worldPos);
+                setSelectedBody(info);
+              } else {
                 cameraRef.current?.setLockedTarget(null);
                 setSelectedBody(null);
               }

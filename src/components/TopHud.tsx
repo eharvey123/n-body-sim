@@ -356,8 +356,23 @@ export function TopHud({
               className="font-mono-num"
               style={{ fontSize: 11, color: '#94a3b8', marginTop: 3 }}
             >
-              Flatness h/R {stats.diskFlatness.toFixed(2)} · {Math.round(stats.fps)}{' '}
-              FPS
+              Flatness h/R {stats.diskFlatness.toFixed(2)} ·{' '}
+              <span title="Display render frame rate (requestAnimationFrame)">
+                {Math.round(stats.fps)} FPS
+              </span>
+              {stats.simFps !== undefined && (
+                <span
+                  style={{ color: '#cbd5e1' }}
+                  title="Completed physics simulation updates per second on the background worker"
+                >
+                  {' '}
+                  ·{' '}
+                  {stats.simFps >= 10
+                    ? Math.round(stats.simFps)
+                    : stats.simFps.toFixed(1)}{' '}
+                  sim/s
+                </span>
+              )}
               {stats.adaptiveFactor > 1 && (
                 <span style={{ color: '#7dd3fc' }}>
                   {' '}

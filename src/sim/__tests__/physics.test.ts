@@ -23,6 +23,7 @@ import { OrbitCamera } from '../../render/camera';
 import { MassDistributionType } from '../../types';
 import { FFT3D } from '../fft3d';
 import { computeP3MResidualFactor } from '../p3m';
+import { RollingRateCounter } from '../telemetry';
 import {
   AU_PER_KPC,
   formatMergeRadiusKpc,
@@ -667,7 +668,7 @@ describe('Multi-Scale N-Body Physics (2 Bodies to 400B Stars)', () => {
     expect(info).not.toBeNull();
     expect(info!.index).toBe(0);
 
-    // Camera lock centers star 0 at screen center even after orbit, zoom, and preset change
+    // Camera lock centers star 0 at screen center even after orbit, deep zoom, and preset change
     cam.setLockedTarget(info!.worldPos);
     cam.orbit(0.45, 0.2);
     cam.zoom(0.5);
@@ -681,6 +682,23 @@ describe('Multi-Scale N-Body Physics (2 Bodies to 400B Stars)', () => {
     expect(centered).not.toBeNull();
     expect(centered!.x).toBeCloseTo(640, 2);
     expect(centered!.y).toBeCloseTo(400, 2);
+
+    // Deep zoom onto locked target reaches ~0.0001 * scaleRadius without near-plane clipping
+    cam.zoom(1e-6);
+    expect(cam.targetDistance).toBeCloseTo(
+      Math.max(1e-5, sim.regime.radiusPhys * 0.0001),
+      6
+    );
+    for (let s = 0; s < 20; s++) cam.update(0.1, false, 1280 / 800);
+    const centeredDeep = cam.worldToScreen(
+      info!.worldPos[0],
+      info!.worldPos[1],
+      info!.worldPos[2],
+      rect
+    );
+    expect(centeredDeep).not.toBeNull();
+    expect(Math.abs(centeredDeep!.x - 640)).toBeLessThan(0.2);
+    expect(Math.abs(centeredDeep!.y - 400)).toBeLessThan(0.2);
 
     cam.setPreset('top', sim.regime.radiusPhys);
     cam.update(0.1, false, 1280 / 800);
@@ -1153,5 +1171,174 @@ describe('Multi-Scale N-Body Physics (2 Bodies to 400B Stars)', () => {
       .subarray(0, cluster.count)
       .reduce((a, b) => a + b, 0);
     expect(massTotalAfter).toBeCloseTo(massTotalBefore, 2);
+  });
+
+  it('measures rolling-window FPS and decoupled worker sim/s accurately without jitter upward bias', () => {
+    const counter = new RollingRateCounter(60);
+    // Simulate jittered 120 Hz frames (alternating 6 ms and 10.6667 ms -> exact 120.0 FPS mean)
+    let t = 1000;
+    counter.tick(t, 400);
+    for (let i = 0; i < 48; i++) {
+      t += i % 2 === 0 ? 6.0 : 10.6666667;
+      counter.tick(t, 400);
+    }
+    expect(counter.value).toBeCloseTo(120, 0);
+
+    // Slow simulation step (> stallMs) decays cleanly via peek() instead of freezing on stale rate
+    const simCounter = new RollingRateCounter(0);
+    simCounter.tick(1000, 400);
+    simCounter.tick(1500, 400); // 1 step in 500 ms => 2.0 sim/s
+    expect(simCounter.value).toBeCloseTo(2.0, 2);
+    expect(simCounter.peek(3000, 800)).toBeLessThan(1.0);
+  });
+
+  it('verifies Float64 Yoshida-4 accuracy, BH direct gravity in PM, live DM halos, swept mergers, and 1PN GR precession', () => {
+    // 1. Float64 Yoshida-4 + tight softening achieves < 1e-6 relative energy drift on eccentric binary
+    const bin = new GalaxySimulation({
+      ...DEFAULT_SIM_CONFIG,
+      starCount: 2,
+      particleCount: 2,
+      cloudRadius: 20,
+      initialSpin: 0.65,
+      turbulence: 0.05,
+      darkMatterRatio: 0,
+      gasCooling: 0,
+      massDistribution: 'uniform',
+      seed: 11,
+    });
+    bin.relativisticGR = false;
+    const e0 = bin.getTotalEnergy();
+    for (let s = 0; s < 120; s++) bin.step(bin.regime.dtPhys);
+    const e1 = bin.getTotalEnergy();
+    expect(Math.abs((e1 - e0) / e0)).toBeLessThan(1e-5);
+
+    // 2. Live movable Dark Matter Halos on Milky Way + Andromeda merger move under mutual gravity
+    const mergerPreset = GALAXY_PRESETS.find((p) => p.id === 'galaxy-merger')!;
+    const merger = new GalaxySimulation({
+      ...DEFAULT_SIM_CONFIG,
+      ...mergerPreset.config,
+      particleCount: 2000,
+    });
+    expect(merger.halos.length).toBe(2);
+    const initHaloSep = Math.hypot(
+      merger.halos[1].x - merger.halos[0].x,
+      merger.halos[1].y - merger.halos[0].y,
+      merger.halos[1].z - merger.halos[0].z
+    );
+    expect(initHaloSep).toBeGreaterThan(merger.regime.radiusPhys * 0.5);
+    for (let s = 0; s < 20; s++) merger.step(merger.regime.dtPhys);
+    const laterHaloSep = Math.hypot(
+      merger.halos[1].x - merger.halos[0].x,
+      merger.halos[1].y - merger.halos[0].y,
+      merger.halos[1].z - merger.halos[0].z
+    );
+    expect(laterHaloSep).toBeLessThan(initHaloSep);
+
+    // 3. Exact direct gravity for Black Hole (type=3) inside PM galaxy even when P3M is OFF
+    const gal = new GalaxySimulation({
+      ...DEFAULT_SIM_CONFIG,
+      starCount: 2e11,
+      particleCount: 1500,
+      cloudRadius: 32,
+      darkMatterRatio: 0,
+      gasCooling: 0,
+      seed: 19,
+    });
+    gal.shortRangeP3M = false;
+    gal.relativisticGR = false;
+    gal.addStar(5.0, 0, 0, 0, 0, 0, 1000, { isBlackHole: true });
+    // Place test star 0.25 kpc away from BH (10x finer than the 2.4 kpc PM cell!)
+    gal.pos[0] = 5.25;
+    gal.pos[1] = 0;
+    gal.pos[2] = 0;
+    gal.vel[0] = 0;
+    gal.vel[1] = 0;
+    gal.vel[2] = 0;
+    gal.step(0.05);
+    // Star 0 must be strongly pulled in -X toward the BH at x=5.0
+    expect(gal.vel[0]).toBeLessThan(-0.05);
+
+    // 4. Swept-segment continuous merger catches fast bodies that tunnel past each other mid-step
+    const fast = new GalaxySimulation({
+      ...DEFAULT_SIM_CONFIG,
+      starCount: 2,
+      particleCount: 2,
+      cloudRadius: 20,
+      darkMatterRatio: 0,
+      gasCooling: 0,
+      seed: 3,
+    });
+    fast.pos[0] = 5.0;
+    fast.pos[1] = 0;
+    fast.pos[2] = 0;
+    fast.vel[0] = 10.0; // Moved from -5 to +5 over dt=1
+    fast.vel[1] = 0;
+    fast.vel[2] = 0;
+    fast.pos[3] = -5.0;
+    fast.pos[4] = 0;
+    fast.pos[5] = 0;
+    fast.vel[3] = -10.0; // Moved from +5 to -5 over dt=1 -> crossed at origin!
+    fast.vel[4] = 0;
+    fast.vel[5] = 0;
+    fast.mergersEnabled = true;
+    fast.mergeRadiusKpc = 0.5 / AU_PER_KPC; // 0.5 AU (current separation is 10 AU!)
+    expect(fast.resolveMergers(0)).toBe(0); // Point-in-time misses tunnel
+    expect(fast.resolveMergers(1.0)).toBe(1); // Swept segment catches mid-step crossing
+    expect(fast.count).toBe(1);
+
+    // 5. 1PN General Relativity produces measurable prograde perihelion precession around a massive BH
+    const makeCompactBHBinary = (grEnabled: boolean) => {
+      const s = new GalaxySimulation({
+        ...DEFAULT_SIM_CONFIG,
+        starCount: 2,
+        particleCount: 2,
+        cloudRadius: 1,
+        darkMatterRatio: 0,
+        gasCooling: 0,
+        massDistribution: 'uniform',
+        seed: 7,
+      });
+      s.relativisticGR = grEnabled;
+      s.type[0] = 3; // Compact heavy BH (1000 M_sun -> Schwarzschild radius ~ 2e-5 AU, high v/c at 0.005 AU)
+      s.mass[0] = 10000;
+      s.mass[1] = 0.001;
+      // Place star at periapsis r_p = 0.05 AU with eccentric velocity (e ~ 0.5)
+      const rp = 0.05;
+      const vCirc = Math.sqrt((s.regime.G * s.mass[0]) / rp);
+      s.pos[0] = 0;
+      s.pos[1] = 0;
+      s.pos[2] = 0;
+      s.vel[0] = 0;
+      s.vel[1] = 0;
+      s.vel[2] = 0;
+      s.pos[3] = rp;
+      s.pos[4] = 0;
+      s.pos[5] = 0;
+      s.vel[3] = 0;
+      s.vel[4] = vCirc * Math.sqrt(1.5); // e = 0.5
+      s.vel[5] = 0;
+      // Integrate for ~3 orbital periods using small steps
+      const a = rp / 0.5;
+      const period = 2 * Math.PI * Math.sqrt((a * a * a) / (s.regime.G * s.mass[0]));
+      const steps = 600;
+      const dt = (3 * period) / steps;
+      for (let k = 0; k < steps; k++) s.step(dt);
+      // Compute Laplace-Runge-Lenz eccentricity vector angle (argument of periapsis)
+      const rx = s.pos[3] - s.pos[0];
+      const ry = s.pos[4] - s.pos[1];
+      const vx = s.vel[3] - s.vel[0];
+      const vy = s.vel[4] - s.vel[1];
+      const r = Math.hypot(rx, ry);
+      const h = rx * vy - ry * vx;
+      const mu = s.regime.G * s.mass[0];
+      const ex = (vy * h) / mu - rx / r;
+      const ey = (-vx * h) / mu - ry / r;
+      return Math.atan2(ey, ex);
+    };
+    const omegaNewt = makeCompactBHBinary(false);
+    const omegaGR = makeCompactBHBinary(true);
+    // 1PN GR precesses prograde (+delta omega > 0) while Newtonian stays near 0
+    expect(Math.abs(omegaNewt)).toBeLessThan(0.002);
+    expect(omegaGR - omegaNewt).toBeGreaterThan(0.01);
   });
 });

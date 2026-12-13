@@ -3,15 +3,21 @@
 import { OrbitCamera } from '../render/camera';
 import {
   computeTrailRingLen,
+  DarkMatterHalo,
   TRAIL_LEN,
   TRAIL_MAX_BODIES,
   TRAIL_MAX_RING_LEN,
   TRAIL_TOTAL_SLOTS,
 } from '../sim/galaxySim';
-import { createRng, generateProtogalacticCloud } from '../sim/initialConditions';
+import {
+  createRng,
+  DarkMatterHaloInit,
+  generateProtogalacticCloud,
+} from '../sim/initialConditions';
 import { computeMassSummary, MassSummary } from '../sim/massDistribution';
 import { MERGE_RAD_MIN_KPC, mergeRadiusToPhys } from '../sim/mergers';
 import { P3M_GRID_SIZE } from '../sim/p3m';
+import { buildTruncatedGreenKernel } from '../sim/pmSolver';
 import { computeScaleRegime, ScaleRegime } from '../sim/scaleRegime';
 import { buildRotationCurves, integratePreviewArc } from '../sim/telemetry';
 import {
@@ -85,54 +91,20 @@ const REGIME_KIND_INDEX: Record<ScaleRegime['kind'], number> = {
   galaxy: 3,
 };
 
+const SIM_UNIFORM_BYTES = 224;
+const C_LIGHT_KMS = 299792.458;
+
 function buildGreenKernel(
   radiusPhys: number,
   gConst: number
 ): Float32Array<ArrayBuffer> {
-  const halfX = 2.4 * radiusPhys;
-  const halfY = 2.4 * radiusPhys;
-  const halfZ = 1.6 * radiusPhys;
-  const lx = 2 * halfX;
-  const ly = 2 * halfY;
-  const lz = 2 * halfZ;
-  const dx = lx / GRID_NX;
-  const dy = ly / GRID_NY;
-  const dz = lz / GRID_NZ;
-  const cellVol = dx * dy * dz;
-  const sigmaSoft = 0.65 * dx;
-  const kSoft2 = (0.35 / halfX) ** 2;
-
-  const greenK = new Float32Array(GRID_SIZE);
-  const dkx = (2 * Math.PI) / lx;
-  const dky = (2 * Math.PI) / ly;
-  const dkz = (2 * Math.PI) / lz;
-
-  for (let i = 0; i < GRID_NX; i++) {
-    const ix = i <= GRID_NX >> 1 ? i : i - GRID_NX;
-    const kx = ix * dkx;
-    const kx2 = kx * kx;
-    for (let j = 0; j < GRID_NY; j++) {
-      const iy = j <= GRID_NY >> 1 ? j : j - GRID_NY;
-      const ky = iy * dky;
-      const kxy2 = kx2 + ky * ky;
-      const rowBase = (i * GRID_NY + j) * GRID_NZ;
-      for (let k = 0; k < GRID_NZ; k++) {
-        const iz = k <= GRID_NZ >> 1 ? k : k - GRID_NZ;
-        const kz = iz * dkz;
-        const k2 = kxy2 + kz * kz;
-        const idx = rowBase + k;
-        if (k2 === 0) {
-          greenK[idx] = 0;
-        } else {
-          greenK[idx] =
-            ((-4 * Math.PI * gConst) / cellVol) *
-            Math.exp(-0.5 * k2 * sigmaSoft * sigmaSoft) /
-            (k2 + kSoft2);
-        }
-      }
-    }
-  }
-  return greenK;
+  return buildTruncatedGreenKernel(
+    GRID_NX,
+    GRID_NY,
+    GRID_NZ,
+    radiusPhys,
+    gConst
+  );
 }
 
 function buildGridVertices(radiusPhys: number): Float32Array<ArrayBuffer> {
@@ -186,8 +158,10 @@ export class WebGPUSimulationEngine {
   timeValue = 0;
   adaptiveTimestep = true;
   shortRangeP3M = true;
+  relativisticGR = true;
   mergersEnabled = false;
   mergeRadiusKpc = MERGE_RAD_MIN_KPC;
+  private halos: DarkMatterHalo[] = [];
   private mergedCount = 0;
   private mergeTick = 0;
   private lastAdaptiveFactor = 1;
@@ -269,10 +243,10 @@ export class WebGPUSimulationEngine {
   private readonly blurHorizBuf: GPUBuffer;
   private readonly blurVertBuf: GPUBuffer;
 
-  private readonly simUniformArr = new ArrayBuffer(160);
+  private readonly simUniformArr = new ArrayBuffer(SIM_UNIFORM_BYTES);
   private readonly simUniformU32 = new Uint32Array(this.simUniformArr);
   private readonly simUniformF32 = new Float32Array(this.simUniformArr);
-  private readonly trailBatchArr = new ArrayBuffer(MAX_STEP_BATCH * 160);
+  private readonly trailBatchArr = new ArrayBuffer(MAX_STEP_BATCH * SIM_UNIFORM_BYTES);
   private readonly trailStepSlot = new Int32Array(MAX_STEP_BATCH);
   private readonly pickUniformF32 = new Float32Array(24);
   private readonly renderUniformArr = new ArrayBuffer(208);
@@ -354,10 +328,13 @@ export class WebGPUSimulationEngine {
   private blurVFromBBG!: GPUBindGroup;
   private compositeBG!: GPUBindGroup;
 
-  // Offscreen HDR + Bloom Textures
+  // Offscreen HDR + Bloom Textures & Cached Views
   private sceneTex: GPUTexture | null = null;
   private bloomATex: GPUTexture | null = null;
   private bloomBTex: GPUTexture | null = null;
+  private sceneView: GPUTextureView | null = null;
+  private bloomAView: GPUTextureView | null = null;
+  private bloomBView: GPUTextureView | null = null;
   private width = 0;
   private height = 0;
   private dpr = 1;
@@ -603,23 +580,23 @@ export class WebGPUSimulationEngine {
 
     // Uniform buffers
     this.simUniformFwdBuf = device.createBuffer({
-      size: 160,
+      size: SIM_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.simUniformInvBuf = device.createBuffer({
-      size: 160,
+      size: SIM_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.trailUniformBuf = device.createBuffer({
-      size: 160,
+      size: SIM_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.trailBatchUploadBuf = device.createBuffer({
-      size: MAX_STEP_BATCH * 160,
+      size: MAX_STEP_BATCH * SIM_UNIFORM_BYTES,
       usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     this.copyTrailUniformBuf = device.createBuffer({
-      size: 160,
+      size: SIM_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.repackUniformBuf = device.createBuffer({
@@ -1056,6 +1033,7 @@ export class WebGPUSimulationEngine {
         { binding: 3, resource: { buffer: this.p3mHeadBuf } },
         { binding: 4, resource: { buffer: this.p3mNextBuf } },
         { binding: 5, resource: { buffer: this.mergeParentBuf } },
+        { binding: 6, resource: { buffer: this.velRhoBuf } },
       ],
     });
 
@@ -1169,8 +1147,8 @@ export class WebGPUSimulationEngine {
     timeValue: number,
     copySlot = 0
   ): void {
-    const u32 = new Uint32Array(outArr, byteOffset, 40);
-    const f32 = new Float32Array(outArr, byteOffset, 40);
+    const u32 = new Uint32Array(outArr, byteOffset, SIM_UNIFORM_BYTES / 4);
+    const f32 = new Float32Array(outArr, byteOffset, SIM_UNIFORM_BYTES / 4);
     const R = this.regime.radiusPhys;
     const halfX = 2.4 * R;
     const halfY = 2.4 * R;
@@ -1180,7 +1158,7 @@ export class WebGPUSimulationEngine {
     const dz = (2 * halfZ) / GRID_NZ;
     const fixedScale = 2e9 / Math.max(1e-12, this.totalBaryonMass);
     const epsFrac =
-      this.count <= 10 ? 0.002 : this.regime.kind === 'stellar' ? 0.015 : 0.035;
+      this.count <= 10 ? 1e-5 : this.regime.kind === 'stellar' ? 0.015 : 0.035;
 
     u32[0] = this.count;
     u32[1] = this.config.massDistribution === 'central-dominant' ? 1 : 0;
@@ -1235,9 +1213,137 @@ export class WebGPUSimulationEngine {
       ? Math.max(1e-9, mergeRadiusToPhys(this.mergeRadiusKpc, this.regime.lengthUnit))
       : 0;
     f32[36] = typeof performance !== 'undefined' ? performance.now() * 0.001 : 0;
-    u32[37] = 0;
-    u32[38] = 0;
-    u32[39] = 0;
+    const cPhys = C_LIGHT_KMS / Math.max(1e-9, this.regime.velToKmS);
+    u32[37] = this.relativisticGR ? 1 : 0;
+    f32[38] = 1 / (cPhys * cPhys);
+    u32[39] = Math.min(2, this.halos.length);
+
+    const h0 = this.halos[0];
+    if (h0) {
+      f32[40] = h0.x;
+      f32[41] = h0.y;
+      f32[42] = h0.z;
+      f32[43] = h0.mass;
+      f32[44] = h0.coreMass;
+      f32[45] = h0.scaleRadius;
+      f32[46] = h0.epsDm;
+      f32[47] = h0.epsCore;
+    } else {
+      f32.fill(0, 40, 48);
+    }
+
+    const h1 = this.halos[1];
+    if (h1) {
+      f32[48] = h1.x;
+      f32[49] = h1.y;
+      f32[50] = h1.z;
+      f32[51] = h1.mass;
+      f32[52] = h1.coreMass;
+      f32[53] = h1.scaleRadius;
+      f32[54] = h1.epsDm;
+      f32[55] = h1.epsCore;
+    } else {
+      f32.fill(0, 48, 56);
+    }
+  }
+
+  private initLiveHalos(haloInits?: DarkMatterHaloInit[]): void {
+    this.halos = [];
+    const dmWeight = this.regime.dmWeight;
+    const coreWeight = this.regime.coreAnchorWeight;
+    if (dmWeight <= 0 && coreWeight <= 0) return;
+
+    const R = this.regime.radiusPhys;
+    const totalDm = dmWeight * this.config.darkMatterRatio * this.totalBaryonMass;
+    const totalCore = coreWeight * 0.025 * this.totalBaryonMass;
+    if (totalDm <= 0 && totalCore <= 0) return;
+
+    const epsDm = 0.25 * (R / 32);
+    const epsCore = 1.2 * (R / 32);
+    if (haloInits && haloInits.length > 0) {
+      for (const h of haloInits.slice(0, 2)) {
+        this.halos.push({
+          x: h.x,
+          y: h.y,
+          z: h.z,
+          vx: h.vx,
+          vy: h.vy,
+          vz: h.vz,
+          ax: 0,
+          ay: 0,
+          az: 0,
+          mass: totalDm * h.massFrac,
+          coreMass: totalCore * h.massFrac,
+          scaleRadius: h.scaleRadius,
+          epsDm,
+          epsCore,
+        });
+      }
+    } else {
+      this.halos.push({
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        ax: 0,
+        ay: 0,
+        az: 0,
+        mass: totalDm,
+        coreMass: totalCore,
+        scaleRadius: 0.72 * R,
+        epsDm,
+        epsCore,
+      });
+    }
+  }
+
+  private stepLiveHalos(dtTotal: number): void {
+    if (this.halos.length < 2 || dtTotal <= 0) return;
+    const G = this.regime.G;
+    const ha = this.halos[0];
+    const hb = this.halos[1];
+    const ma = ha.mass + ha.coreMass;
+    const mb = hb.mass + hb.coreMass;
+    const soft = 0.45 * (ha.scaleRadius + hb.scaleRadius);
+    const soft2 = soft * soft;
+
+    const sub = 4;
+    const dt = dtTotal / sub;
+    const half = 0.5 * dt;
+    for (let s = 0; s < sub; s++) {
+      let dx = hb.x - ha.x;
+      let dy = hb.y - ha.y;
+      let dz = hb.z - ha.z;
+      let r2 = dx * dx + dy * dy + dz * dz + soft2;
+      let invR3 = G / (r2 * Math.sqrt(r2));
+      ha.vx += half * mb * dx * invR3;
+      ha.vy += half * mb * dy * invR3;
+      ha.vz += half * mb * dz * invR3;
+      hb.vx -= half * ma * dx * invR3;
+      hb.vy -= half * ma * dy * invR3;
+      hb.vz -= half * ma * dz * invR3;
+
+      ha.x += dt * ha.vx;
+      ha.y += dt * ha.vy;
+      ha.z += dt * ha.vz;
+      hb.x += dt * hb.vx;
+      hb.y += dt * hb.vy;
+      hb.z += dt * hb.vz;
+
+      dx = hb.x - ha.x;
+      dy = hb.y - ha.y;
+      dz = hb.z - ha.z;
+      r2 = dx * dx + dy * dy + dz * dz + soft2;
+      invR3 = G / (r2 * Math.sqrt(r2));
+      ha.vx += half * mb * dx * invR3;
+      ha.vy += half * mb * dy * invR3;
+      ha.vz += half * mb * dz * invR3;
+      hb.vx -= half * ma * dx * invR3;
+      hb.vy -= half * ma * dy * invR3;
+      hb.vz -= half * ma * dz * invR3;
+    }
   }
 
   setTrailDurationFrac(frac: number): void {
@@ -1329,8 +1435,7 @@ export class WebGPUSimulationEngine {
     this.device.queue.writeBuffer(targetBuf, 0, this.simUniformArr);
   }
 
-  private encodeGravityPasses(enc: GPUCommandEncoder): void {
-    const pass = enc.beginComputePass();
+  private encodeGravityPassesInPass(pass: GPUComputePassEncoder): void {
     if (this.regime.solverMode === 'direct') {
       pass.setPipeline(this.directGravPipe);
       pass.setBindGroup(0, this.directGravBG);
@@ -1405,6 +1510,11 @@ export class WebGPUSimulationEngine {
         pass.dispatchWorkgroups(partWGs);
       }
     }
+  }
+
+  private encodeGravityPasses(enc: GPUCommandEncoder): void {
+    const pass = enc.beginComputePass();
+    this.encodeGravityPassesInPass(pass);
     pass.end();
   }
 
@@ -1464,6 +1574,7 @@ export class WebGPUSimulationEngine {
     const cloud = generateProtogalacticCloud(this.config, this.regime);
     this.totalBaryonMass = cloud.totalBaryonMass;
     this.refRho = cloud.refRho;
+    this.initLiveHalos(cloud.halos);
     this.massSummary = computeMassSummary(cloud.mass);
 
     const n = this.count;
@@ -1891,6 +2002,7 @@ export class WebGPUSimulationEngine {
     const minInterval =
       activeTrailDur > 0 ? activeTrailDur / (this.trailRingLen * 0.88) : 0;
 
+    this.stepLiveHalos(dtPhys * numSubsteps);
     this.writeSimUniforms(dtPhys, -1.0, this.simUniformFwdBuf);
     this.writeSimUniforms(dtPhys, 1.0, this.simUniformInvBuf);
 
@@ -1910,7 +2022,7 @@ export class WebGPUSimulationEngine {
         ) {
           this.packSimUniforms(
             this.trailBatchArr,
-            uploadCount * 160,
+            uploadCount * SIM_UNIFORM_BYTES,
             dtPhys,
             -1.0,
             this.trailHead,
@@ -1933,42 +2045,42 @@ export class WebGPUSimulationEngine {
           0,
           this.trailBatchArr,
           0,
-          uploadCount * 160
+          uploadCount * SIM_UNIFORM_BYTES
         );
       }
 
       const enc = this.device.createCommandEncoder();
+      let activePass: GPUComputePassEncoder | null = null;
       for (let s = 0; s < chunk; s++) {
+        if (!activePass) {
+          activePass = enc.beginComputePass();
+        }
         if (this.regime.solverMode === 'direct' && this.count <= 64) {
-          const pAdap = enc.beginComputePass();
-          pAdap.setPipeline(this.directAdaptivePipe);
-          pAdap.setBindGroup(0, this.directAdaptiveBG);
-          pAdap.dispatchWorkgroups(1);
-          pAdap.end();
+          activePass.setPipeline(this.directAdaptivePipe);
+          activePass.setBindGroup(0, this.directAdaptiveBG);
+          activePass.dispatchWorkgroups(1);
         } else {
-          const p1 = enc.beginComputePass();
-          p1.setPipeline(this.halfKickPipe);
-          p1.setBindGroup(0, this.halfKickBG);
-          p1.dispatchWorkgroups(partWGs);
-          p1.end();
+          activePass.setPipeline(this.halfKickPipe);
+          activePass.setBindGroup(0, this.halfKickBG);
+          activePass.dispatchWorkgroups(partWGs);
 
-          this.encodeGravityPasses(enc);
+          this.encodeGravityPassesInPass(activePass);
 
-          const p2 = enc.beginComputePass();
-          p2.setPipeline(this.secondKickPipe);
-          p2.setBindGroup(0, this.secondKickBG);
-          p2.dispatchWorkgroups(partWGs);
-          p2.end();
+          activePass.setPipeline(this.secondKickPipe);
+          activePass.setBindGroup(0, this.secondKickBG);
+          activePass.dispatchWorkgroups(partWGs);
         }
 
         const slot = this.trailStepSlot[s];
         if (slot >= 0) {
+          activePass.end();
+          activePass = null;
           enc.copyBufferToBuffer(
             this.trailBatchUploadBuf,
-            slot * 160,
+            slot * SIM_UNIFORM_BYTES,
             this.trailUniformBuf,
             0,
-            160
+            SIM_UNIFORM_BYTES
           );
           const tPass = enc.beginComputePass();
           tPass.setPipeline(this.recordTrailsPipe);
@@ -1976,6 +2088,10 @@ export class WebGPUSimulationEngine {
           tPass.dispatchWorkgroups(1);
           tPass.end();
         }
+      }
+      if (activePass) {
+        activePass.end();
+        activePass = null;
       }
       const runMergerNow =
         this.mergersEnabled &&
@@ -2066,6 +2182,9 @@ export class WebGPUSimulationEngine {
       const sceneView = this.sceneTex.createView();
       const bloomAView = this.bloomATex.createView();
       const bloomBView = this.bloomBTex.createView();
+      this.sceneView = sceneView;
+      this.bloomAView = bloomAView;
+      this.bloomBView = bloomBView;
 
       this.brightBG = this.device.createBindGroup({
         layout: this.brightPipe.getBindGroupLayout(0),
@@ -2199,7 +2318,7 @@ export class WebGPUSimulationEngine {
     const scenePass = enc.beginRenderPass({
       colorAttachments: [
         {
-          view: this.sceneTex!.createView(),
+          view: this.sceneView!,
           clearValue: { r: 0, g: 0, b: 0, a: 1 },
           loadOp: 'clear',
           storeOp: 'store',
@@ -2237,7 +2356,7 @@ export class WebGPUSimulationEngine {
       const bExtract = enc.beginRenderPass({
         colorAttachments: [
           {
-            view: this.bloomATex!.createView(),
+            view: this.bloomAView!,
             clearValue: { r: 0, g: 0, b: 0, a: 1 },
             loadOp: 'clear',
             storeOp: 'store',
@@ -2253,7 +2372,7 @@ export class WebGPUSimulationEngine {
         const hBlur = enc.beginRenderPass({
           colorAttachments: [
             {
-              view: this.bloomBTex!.createView(),
+              view: this.bloomBView!,
               clearValue: { r: 0, g: 0, b: 0, a: 1 },
               loadOp: 'clear',
               storeOp: 'store',
@@ -2268,7 +2387,7 @@ export class WebGPUSimulationEngine {
         const vBlur = enc.beginRenderPass({
           colorAttachments: [
             {
-              view: this.bloomATex!.createView(),
+              view: this.bloomAView!,
               clearValue: { r: 0, g: 0, b: 0, a: 1 },
               loadOp: 'clear',
               storeOp: 'store',
@@ -2284,7 +2403,7 @@ export class WebGPUSimulationEngine {
       const clearBloom = enc.beginRenderPass({
         colorAttachments: [
           {
-            view: this.bloomATex!.createView(),
+            view: this.bloomAView!,
             clearValue: { r: 0, g: 0, b: 0, a: 1 },
             loadOp: 'clear',
             storeOp: 'store',

@@ -899,6 +899,29 @@ export function ControlPanel({
             color: '#cbd5e1',
             cursor: 'pointer',
           }}
+          title="1st-order Post-Newtonian General Relativity (perihelion precession for Black Holes and close few-body orbits)"
+        >
+          <span>Relativistic GR (1PN)</span>
+          <input
+            type="checkbox"
+            aria-label="Relativistic GR 1PN correction"
+            checked={visualConfig.relativisticGR}
+            onChange={(e) =>
+              onUpdateVisual('relativisticGR', e.target.checked)
+            }
+            style={{ accentColor: '#38bdf8', cursor: 'pointer' }}
+          />
+        </label>
+
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            fontSize: 12,
+            color: '#cbd5e1',
+            cursor: 'pointer',
+          }}
           title="Combine stars & black holes within Merge Radius, summing mass and conserving momentum"
         >
           <span>Body Mergers (Stars &amp; BH)</span>

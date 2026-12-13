@@ -4,7 +4,11 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-function mulMat4(out: Float32Array, a: Float32Array, b: Float32Array): void {
+function mulMat4(
+  out: Float32Array,
+  a: ArrayLike<number>,
+  b: ArrayLike<number>
+): void {
   for (let col = 0; col < 4; col++) {
     const b0 = b[col * 4];
     const b1 = b[col * 4 + 1];
@@ -38,9 +42,9 @@ export class OrbitCamera {
   corotateEnabled = false;
   corotateAngle = 0;
 
-  private readonly viewMat = new Float32Array(16);
-  private readonly projMat = new Float32Array(16);
-  private readonly projMatWebGPU = new Float32Array(16);
+  private readonly viewMat = new Float64Array(16);
+  private readonly projMat = new Float64Array(16);
+  private readonly projMatWebGPU = new Float64Array(16);
   readonly viewProj = new Float32Array(16);
   readonly viewProjWebGPU = new Float32Array(16);
   readonly eyePos: [number, number, number] = [0, 0, 0];
@@ -136,7 +140,9 @@ export class OrbitCamera {
   }
 
   zoom(scaleFactor: number): void {
-    const minD = this.scaleRadius * (this.lockedTarget ? 0.04 : 0.14);
+    const minD = this.lockedTarget
+      ? Math.max(1e-5, this.scaleRadius * 0.0001)
+      : this.scaleRadius * 0.14;
     const maxD = this.scaleRadius * 8.5;
     this.targetDistance = clamp(this.targetDistance * scaleFactor, minD, maxD);
   }
@@ -265,9 +271,9 @@ export class OrbitCamera {
     v[15] = 1;
 
     const fovY = (48 * Math.PI) / 180;
-    const near = Math.min(
-      Math.max(0.002, this.distance * 0.08),
-      Math.max(0.005, this.scaleRadius * 0.01)
+    const near = Math.max(
+      1e-6,
+      Math.min(this.distance * 0.05, this.scaleRadius * 0.01)
     );
     const far = Math.max(100, this.scaleRadius * 60, this.distance * 30);
     const f = 1 / Math.tan(fovY * 0.5);
@@ -394,7 +400,7 @@ export class OrbitCamera {
     const xClip = vp[0] * wx + vp[4] * wy + vp[8] * wz + vp[12];
     const yClip = vp[1] * wx + vp[5] * wy + vp[9] * wz + vp[13];
     const wClip = vp[3] * wx + vp[7] * wy + vp[11] * wz + vp[15];
-    if (wClip <= 1e-5) return null;
+    if (wClip <= 1e-6) return null;
     const ndcX = xClip / wClip;
     const ndcY = yClip / wClip;
     return {

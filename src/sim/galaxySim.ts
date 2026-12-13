@@ -5,7 +5,11 @@ import {
   SimConfig,
   SimStats,
 } from '../types';
-import { createRng, generateProtogalacticCloud } from './initialConditions';
+import {
+  createRng,
+  DarkMatterHaloInit,
+  generateProtogalacticCloud,
+} from './initialConditions';
 import { computeMassSummary, MassSummary } from './massDistribution';
 import {
   MERGE_RAD_MIN_KPC,
@@ -20,6 +24,30 @@ import { buildRotationCurves, integratePreviewArc } from './telemetry';
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+const CBRT2 = Math.cbrt(2);
+const YOSHIDA_W1 = 1 / (2 - CBRT2);
+const YOSHIDA_W0 = -CBRT2 / (2 - CBRT2);
+const YOSHIDA_C1 = 0.5 * YOSHIDA_W1;
+const YOSHIDA_C2 = 0.5 * (YOSHIDA_W1 + YOSHIDA_W0);
+const C_LIGHT_KMS = 299792.458;
+
+export interface DarkMatterHalo {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  ax: number;
+  ay: number;
+  az: number;
+  mass: number;
+  coreMass: number;
+  scaleRadius: number;
+  epsDm: number;
+  epsCore: number;
 }
 
 export const TRAIL_MAX_BODIES = 160;
@@ -76,12 +104,15 @@ export class GalaxySimulation {
   timeValue = 0;
   adaptiveTimestep = true;
   shortRangeP3M = true;
+  relativisticGR = true;
   corotatingFrame = false;
   mergersEnabled = false;
   mergeRadiusKpc = MERGE_RAD_MIN_KPC;
   mergedCount = 0;
+  halos: DarkMatterHalo[] = [];
   private lastAdaptiveFactor = 1;
   private stepCounter = 0;
+  private lastStepDt = 0;
   private initialEnergy = 0;
   private readonly subAccScratch = new Float32Array(3);
   private readonly p3m = new ShortRangeP3M();
@@ -89,6 +120,13 @@ export class GalaxySimulation {
   private pendingFlashes: MergerFlashEvent[] = [];
   private massSampleScratch = new Float32Array(1024);
   private mergerStatsTick = 0;
+  private readonly directMassiveIndices: number[] = [];
+  private readonly savedMassiveMass: number[] = [];
+  private readonly pos64 = new Float64Array(128 * 3);
+  private readonly vel64 = new Float64Array(128 * 3);
+  private readonly acc64 = new Float64Array(128 * 3);
+  private readonly mass64 = new Float64Array(128);
+  private float64Count = 0;
 
   pos: Float32Array;
   vel: Float32Array;
@@ -99,6 +137,8 @@ export class GalaxySimulation {
   ignition: Float32Array;
   starburst: Float32Array;
   sizeFactor: Float32Array;
+  private massLumBoost: Float32Array;
+  private massColorT: Float32Array;
 
   private totalBaryonMass = 10;
   private refRho = 1e-4;
@@ -111,6 +151,7 @@ export class GalaxySimulation {
   };
   private readonly pm: ParticleMeshSolver;
   private radiiScratch: Float32Array;
+  private emitListScratch = new Int32Array(MAX_RENDER_TRAIL_SEGMENTS + 512);
   private initialFlatness = 0.5;
 
   private trailPos = new Float32Array(TRAIL_TOTAL_SLOTS * 3);
@@ -154,9 +195,39 @@ export class GalaxySimulation {
     this.ignition = new Float32Array(this.count);
     this.starburst = new Float32Array(this.count);
     this.sizeFactor = new Float32Array(this.count);
+    this.massLumBoost = new Float32Array(this.count);
+    this.massColorT = new Float32Array(this.count);
     this.radiiScratch = new Float32Array(this.count);
 
     this.reset(this.config);
+  }
+
+  getStepCounter(): number {
+    return this.stepCounter;
+  }
+
+  private rebuildMassRenderCaches(): void {
+    const n = this.count;
+    if (n <= 0) return;
+    if (this.massLumBoost.length < n) {
+      this.massLumBoost = new Float32Array(this.mass.length);
+      this.massColorT = new Float32Array(this.mass.length);
+    }
+    const invAvgMass = 1 / Math.max(1e-18, this.totalBaryonMass / n);
+    const logMin = Math.log(Math.max(1e-18, this.massSummary.min));
+    const logMax = Math.log(Math.max(1e-18, this.massSummary.max));
+    const invLogSpan = logMax - logMin > 1e-6 ? 1 / (logMax - logMin) : 0;
+    const mass = this.mass;
+    const lumOut = this.massLumBoost;
+    const tOut = this.massColorT;
+    for (let i = 0; i < n; i++) {
+      const m = mass[i];
+      lumOut[i] = clamp(Math.pow(m * invAvgMass, 0.22), 0.78, 1.65);
+      tOut[i] =
+        invLogSpan > 0
+          ? clamp((Math.log(Math.max(1e-18, m)) - logMin) * invLogSpan, 0, 1)
+          : 0.5;
+    }
   }
 
   reset(nextConfig?: SimConfig): void {
@@ -177,6 +248,8 @@ export class GalaxySimulation {
       this.ignition = new Float32Array(targetCount);
       this.starburst = new Float32Array(targetCount);
       this.sizeFactor = new Float32Array(targetCount);
+      this.massLumBoost = new Float32Array(targetCount);
+      this.massColorT = new Float32Array(targetCount);
       this.radiiScratch = new Float32Array(targetCount);
     }
 
@@ -185,6 +258,8 @@ export class GalaxySimulation {
     this.pendingFlashes = [];
     this.lastAdaptiveFactor = 1;
     this.stepCounter = 0;
+    this.lastStepDt = 0;
+    this.float64Count = 0;
     this.trailHead = 0;
     this.trailSamples = 0;
     this.lastTrailSampleTime = 0;
@@ -228,15 +303,137 @@ export class GalaxySimulation {
     this.sizeFactor.set(cloud.sizeFactor);
     this.totalBaryonMass = cloud.totalBaryonMass;
     this.refRho = cloud.refRho;
+    this.initLiveHalos(cloud.halos);
     this.massSummary = computeMassSummary(this.mass.subarray(0, this.count));
+    this.rebuildMassRenderCaches();
 
-    this.computeTotalAcceleration();
+    if (this.regime.solverMode === 'direct' && this.count <= 128) {
+      this.resetFloat64FromCurrent();
+      this.computeDirectGravity64();
+      this.flushFromFloat64();
+    } else {
+      this.computeTotalAcceleration();
+    }
     const eInit = this.computeEnergyTelemetry();
     this.initialEnergy = eInit.totalEnergy;
     const initStats = this.getStats(60);
     this.initialFlatness = initStats.diskFlatness;
 
     this.recordTrailSample();
+  }
+
+  private initLiveHalos(haloInits?: DarkMatterHaloInit[]): void {
+    this.halos = [];
+    const dmWeight = this.regime.dmWeight;
+    const coreWeight = this.regime.coreAnchorWeight;
+    if (dmWeight <= 0 && coreWeight <= 0) return;
+
+    const R = this.regime.radiusPhys;
+    const totalDm = dmWeight * this.config.darkMatterRatio * this.totalBaryonMass;
+    const totalCore = coreWeight * 0.025 * this.totalBaryonMass;
+    if (totalDm <= 0 && totalCore <= 0) return;
+
+    const epsDm = 0.25 * (R / 32);
+    const epsCore = 1.2 * (R / 32);
+
+    if (haloInits && haloInits.length > 0) {
+      for (const h of haloInits) {
+        this.halos.push({
+          x: h.x,
+          y: h.y,
+          z: h.z,
+          vx: h.vx,
+          vy: h.vy,
+          vz: h.vz,
+          ax: 0,
+          ay: 0,
+          az: 0,
+          mass: totalDm * h.massFrac,
+          coreMass: totalCore * h.massFrac,
+          scaleRadius: h.scaleRadius,
+          epsDm,
+          epsCore,
+        });
+      }
+    } else {
+      this.halos.push({
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        ax: 0,
+        ay: 0,
+        az: 0,
+        mass: totalDm,
+        coreMass: totalCore,
+        scaleRadius: 0.72 * R,
+        epsDm,
+        epsCore,
+      });
+    }
+  }
+
+  private resetFloat64FromCurrent(): void {
+    const n = this.count;
+    if (n > 128) {
+      this.float64Count = 0;
+      return;
+    }
+    for (let i = 0; i < n * 3; i++) {
+      this.pos64[i] = this.pos[i];
+      this.vel64[i] = this.vel[i];
+      this.acc64[i] = this.acc[i];
+    }
+    for (let i = 0; i < n; i++) {
+      this.mass64[i] = this.mass[i];
+    }
+    this.float64Count = n;
+  }
+
+  private syncExternalEditsToFloat64(): void {
+    const n = this.count;
+    if (n > 128) {
+      this.float64Count = 0;
+      return;
+    }
+    if (this.float64Count !== n) {
+      this.resetFloat64FromCurrent();
+      this.computeDirectGravity64();
+      this.flushFromFloat64();
+      return;
+    }
+    let dirty = false;
+    for (let i = 0; i < n * 3; i++) {
+      if (Math.fround(this.pos64[i]) !== this.pos[i]) {
+        this.pos64[i] = this.pos[i];
+        dirty = true;
+      }
+      if (Math.fround(this.vel64[i]) !== this.vel[i]) {
+        this.vel64[i] = this.vel[i];
+        dirty = true;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      if (Math.fround(this.mass64[i]) !== this.mass[i]) {
+        this.mass64[i] = this.mass[i];
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.computeDirectGravity64();
+      this.flushFromFloat64();
+    }
+  }
+
+  private flushFromFloat64(): void {
+    const n = this.count;
+    for (let i = 0; i < n * 3; i++) {
+      this.pos[i] = this.pos64[i];
+      this.vel[i] = this.vel64[i];
+      this.acc[i] = this.acc64[i];
+    }
   }
 
   private ensureCapacity(needed: number): void {
@@ -263,6 +460,8 @@ export class GalaxySimulation {
     this.ignition = growF32(this.ignition, 1);
     this.starburst = growF32(this.starburst, 1);
     this.sizeFactor = growF32(this.sizeFactor, 1);
+    this.massLumBoost = growF32(this.massLumBoost, 1);
+    this.massColorT = growF32(this.massColorT, 1);
     this.radiiScratch = new Float32Array(newCap);
   }
 
@@ -350,8 +549,16 @@ export class GalaxySimulation {
     this.lastTrailSampleTime = this.timeValue;
     this.trackedTurnAccum = 0;
 
-    this.computeTotalAcceleration();
+    this.float64Count = 0;
+    if (this.regime.solverMode === 'direct' && this.count <= 128) {
+      this.resetFloat64FromCurrent();
+      this.computeDirectGravity64();
+      this.flushFromFloat64();
+    } else {
+      this.computeTotalAcceleration();
+    }
     this.massSummary = computeMassSummary(this.mass.subarray(0, this.count));
+    this.rebuildMassRenderCaches();
     this.initialEnergy = this.computeEnergyTelemetry().totalEnergy;
   }
 
@@ -435,8 +642,16 @@ export class GalaxySimulation {
     this.recordTrailSample();
     this.lastTrailSampleTime = this.timeValue;
 
-    this.computeTotalAcceleration();
+    this.float64Count = 0;
+    if (this.regime.solverMode === 'direct' && this.count <= 128) {
+      this.resetFloat64FromCurrent();
+      this.computeDirectGravity64();
+      this.flushFromFloat64();
+    } else {
+      this.computeTotalAcceleration();
+    }
     this.massSummary = computeMassSummary(this.mass.subarray(0, this.count));
+    this.rebuildMassRenderCaches();
     this.initialEnergy = this.computeEnergyTelemetry().totalEnergy;
   }
 
@@ -488,7 +703,7 @@ export class GalaxySimulation {
   private getDirectSofteningSq(): number {
     const epsFrac =
       this.regime.effectiveBodies <= 10
-        ? 0.002
+        ? 1e-5
         : this.regime.kind === 'stellar'
           ? 0.015
           : 0.035;
@@ -496,33 +711,48 @@ export class GalaxySimulation {
     return eps * eps;
   }
 
-  private computeDirectGravity(): void {
-    const n = this.count;
-    const pos = this.pos;
-    const mass = this.mass;
-    const acc = this.acc;
-    const rho = this.rho;
-    const gConst = this.regime.G;
-    const eps2 = this.getDirectSofteningSq();
+  private getInvC2(): number {
+    const cPhys = C_LIGHT_KMS / Math.max(1e-9, this.regime.velToKmS);
+    return 1 / (cPhys * cPhys);
+  }
 
-    acc.fill(0);
-    rho.fill(0);
+  private computeDirectGravity64(): void {
+    const n = this.count;
+    const pos = this.pos64;
+    const vel = this.vel64;
+    const mass = this.mass64;
+    const acc = this.acc64;
+    const rho = this.rho;
+    const type = this.type;
+    const G = this.regime.G;
+    const eps2 = this.getDirectSofteningSq();
+    const useGR = this.relativisticGR;
+    const invC2 = useGR ? this.getInvC2() : 0;
+
+    for (let i = 0; i < n * 3; i++) acc[i] = 0;
+    for (let i = 0; i < n; i++) rho[i] = 0;
 
     for (let i = 0; i < n; i++) {
       const i3 = i * 3;
       const xi = pos[i3];
       const yi = pos[i3 + 1];
       const zi = pos[i3 + 2];
+      const vxi = vel[i3];
+      const vyi = vel[i3 + 1];
+      const vzi = vel[i3 + 2];
       const mi = mass[i];
+      const isBHi = type[i] === 3;
 
       for (let j = i + 1; j < n; j++) {
         const j3 = j * 3;
+        // Vector from i to j
         const dx = pos[j3] - xi;
         const dy = pos[j3 + 1] - yi;
         const dz = pos[j3 + 2] - zi;
 
         const r2 = dx * dx + dy * dy + dz * dz + eps2;
-        const invR3 = gConst / (r2 * Math.sqrt(r2));
+        const r = Math.sqrt(r2);
+        const invR3 = G / (r2 * r);
         const mj = mass[j];
 
         const fxi = dx * invR3;
@@ -540,74 +770,353 @@ export class GalaxySimulation {
         const prox = 1 / r2;
         rho[i] += mj * prox;
         rho[j] += mi * prox;
+
+        if (useGR && (n <= 64 || isBHi || type[j] === 3)) {
+          const vxj = vel[j3];
+          const vyj = vel[j3 + 1];
+          const vzj = vel[j3 + 2];
+          const vi2 = vxi * vxi + vyi * vyi + vzi * vzi;
+          const vj2 = vxj * vxj + vyj * vyj + vzj * vzj;
+          const vivj = vxi * vxj + vyi * vyj + vzi * vzj;
+          const dvx = vxi - vxj;
+          const dvy = vyi - vyj;
+          const dvz = vzi - vzj;
+          // rx = x_i - x_j = -dx
+          const rx = -dx;
+          const ry = -dy;
+          const rz = -dz;
+
+          // 1PN EIH correction on i from j
+          const rDotVj = (rx * vxj + ry * vyj + rz * vzj) / r;
+          const radI =
+            (4 * G * mj + 5 * G * mi) / r -
+            vi2 -
+            2 * vj2 +
+            4 * vivj +
+            1.5 * rDotVj * rDotVj;
+          const velI =
+            rx * (4 * vxi - 3 * vxj) +
+            ry * (4 * vyi - 3 * vyj) +
+            rz * (4 * vzi - 3 * vzj);
+          const facI = mj * invR3 * invC2;
+          let grIx = facI * (radI * rx + velI * dvx);
+          let grIy = facI * (radI * ry + velI * dvy);
+          let grIz = facI * (radI * rz + velI * dvz);
+          const grIMag2 = grIx * grIx + grIy * grIy + grIz * grIz;
+          const maxGrI = 0.35 * ((G * mj) / r2);
+          if (grIMag2 > maxGrI * maxGrI) {
+            const sc = maxGrI / Math.sqrt(grIMag2);
+            grIx *= sc;
+            grIy *= sc;
+            grIz *= sc;
+          }
+          acc[i3] += grIx;
+          acc[i3 + 1] += grIy;
+          acc[i3 + 2] += grIz;
+
+          // Symmetric 1PN EIH correction on j from i (x_j - x_i = +dx, v_j - v_i = -dv)
+          const rDotVi = (dx * vxi + dy * vyi + dz * vzi) / r;
+          const radJ =
+            (4 * G * mi + 5 * G * mj) / r -
+            vj2 -
+            2 * vi2 +
+            4 * vivj +
+            1.5 * rDotVi * rDotVi;
+          const velJ =
+            dx * (4 * vxj - 3 * vxi) +
+            dy * (4 * vyj - 3 * vyi) +
+            dz * (4 * vzj - 3 * vzi);
+          const facJ = mi * invR3 * invC2;
+          let grJx = facJ * (radJ * dx - velJ * dvx);
+          let grJy = facJ * (radJ * dy - velJ * dvy);
+          let grJz = facJ * (radJ * dz - velJ * dvz);
+          const grJMag2 = grJx * grJx + grJy * grJy + grJz * grJz;
+          const maxGrJ = 0.35 * ((G * mi) / r2);
+          if (grJMag2 > maxGrJ * maxGrJ) {
+            const sc = maxGrJ / Math.sqrt(grJMag2);
+            grJx *= sc;
+            grJy *= sc;
+            grJz *= sc;
+          }
+          acc[j3] += grJx;
+          acc[j3 + 1] += grJy;
+          acc[j3 + 2] += grJz;
+        }
+      }
+    }
+
+    this.applyHaloForces(pos, mass, acc, n);
+  }
+
+  private computeDirectGravity(): void {
+    const n = this.count;
+    const pos = this.pos;
+    const vel = this.vel;
+    const mass = this.mass;
+    const acc = this.acc;
+    const rho = this.rho;
+    const type = this.type;
+    const gConst = this.regime.G;
+    const eps2 = this.getDirectSofteningSq();
+    const useGR = this.relativisticGR;
+    const invC2 = useGR ? this.getInvC2() : 0;
+
+    acc.fill(0);
+    rho.fill(0);
+
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const xi = pos[i3];
+      const yi = pos[i3 + 1];
+      const zi = pos[i3 + 2];
+      const mi = mass[i];
+      const isBHi = type[i] === 3;
+
+      for (let j = i + 1; j < n; j++) {
+        const j3 = j * 3;
+        const dx = pos[j3] - xi;
+        const dy = pos[j3 + 1] - yi;
+        const dz = pos[j3 + 2] - zi;
+
+        const r2 = dx * dx + dy * dy + dz * dz + eps2;
+        const r = Math.sqrt(r2);
+        const invR3 = gConst / (r2 * r);
+        const mj = mass[j];
+
+        const fxi = dx * invR3;
+        const fyi = dy * invR3;
+        const fzi = dz * invR3;
+
+        acc[i3] += mj * fxi;
+        acc[i3 + 1] += mj * fyi;
+        acc[i3 + 2] += mj * fzi;
+
+        acc[j3] -= mi * fxi;
+        acc[j3 + 1] -= mi * fyi;
+        acc[j3 + 2] -= mi * fzi;
+
+        const prox = 1 / r2;
+        rho[i] += mj * prox;
+        rho[j] += mi * prox;
+
+        if (useGR && (isBHi || type[j] === 3)) {
+          const vxi = vel[i3];
+          const vyi = vel[i3 + 1];
+          const vzi = vel[i3 + 2];
+          const vxj = vel[j3];
+          const vyj = vel[j3 + 1];
+          const vzj = vel[j3 + 2];
+          const dvx = vxi - vxj;
+          const dvy = vyi - vyj;
+          const dvz = vzi - vzj;
+          const vi2 = vxi * vxi + vyi * vyi + vzi * vzi;
+          const vj2 = vxj * vxj + vyj * vyj + vzj * vzj;
+          const vivj = vxi * vxj + vyi * vyj + vzi * vzj;
+          const rx = -dx;
+          const ry = -dy;
+          const rz = -dz;
+
+          const rDotVj = (rx * vxj + ry * vyj + rz * vzj) / r;
+          const radI =
+            (4 * gConst * mj + 5 * gConst * mi) / r -
+            vi2 -
+            2 * vj2 +
+            4 * vivj +
+            1.5 * rDotVj * rDotVj;
+          const velI =
+            rx * (4 * vxi - 3 * vxj) +
+            ry * (4 * vyi - 3 * vyj) +
+            rz * (4 * vzi - 3 * vzj);
+          const facI = mj * invR3 * invC2;
+          let grIx = facI * (radI * rx + velI * dvx);
+          let grIy = facI * (radI * ry + velI * dvy);
+          let grIz = facI * (radI * rz + velI * dvz);
+          const grIMag2 = grIx * grIx + grIy * grIy + grIz * grIz;
+          const maxGrI = 0.35 * ((gConst * mj) / r2);
+          if (grIMag2 > maxGrI * maxGrI) {
+            const sc = maxGrI / Math.sqrt(grIMag2);
+            grIx *= sc;
+            grIy *= sc;
+            grIz *= sc;
+          }
+          acc[i3] += grIx;
+          acc[i3 + 1] += grIy;
+          acc[i3 + 2] += grIz;
+
+          const rDotVi = (dx * vxi + dy * vyi + dz * vzi) / r;
+          const radJ =
+            (4 * gConst * mi + 5 * gConst * mj) / r -
+            vj2 -
+            2 * vi2 +
+            4 * vivj +
+            1.5 * rDotVi * rDotVi;
+          const velJ =
+            dx * (4 * vxj - 3 * vxi) +
+            dy * (4 * vyj - 3 * vyi) +
+            dz * (4 * vzj - 3 * vzi);
+          const facJ = mi * invR3 * invC2;
+          let grJx = facJ * (radJ * dx - velJ * dvx);
+          let grJy = facJ * (radJ * dy - velJ * dvy);
+          let grJz = facJ * (radJ * dz - velJ * dvz);
+          const grJMag2 = grJx * grJx + grJy * grJy + grJz * grJz;
+          const maxGrJ = 0.35 * ((gConst * mi) / r2);
+          if (grJMag2 > maxGrJ * maxGrJ) {
+            const sc = maxGrJ / Math.sqrt(grJMag2);
+            grJx *= sc;
+            grJy *= sc;
+            grJz *= sc;
+          }
+          acc[j3] += grJx;
+          acc[j3 + 1] += grJy;
+          acc[j3 + 2] += grJz;
+        }
+      }
+    }
+  }
+
+  private applyHaloForces(
+    pos: ArrayLike<number>,
+    mass: ArrayLike<number>,
+    acc: Float32Array | Float64Array,
+    n: number
+  ): void {
+    const halos = this.halos;
+    const hCount = halos.length;
+    if (hCount === 0) return;
+
+    const G = this.regime.G;
+    for (let h = 0; h < hCount; h++) {
+      halos[h].ax = 0;
+      halos[h].ay = 0;
+      halos[h].az = 0;
+    }
+
+    // Mutual halo-halo attraction for multi-galaxy mergers
+    for (let a = 0; a < hCount; a++) {
+      const ha = halos[a];
+      const ma = ha.mass + ha.coreMass;
+      for (let b = a + 1; b < hCount; b++) {
+        const hb = halos[b];
+        const mb = hb.mass + hb.coreMass;
+        const dx = hb.x - ha.x;
+        const dy = hb.y - ha.y;
+        const dz = hb.z - ha.z;
+        const soft = 0.45 * (ha.scaleRadius + hb.scaleRadius);
+        const r2 = dx * dx + dy * dy + dz * dz + soft * soft;
+        const invR3 = G / (r2 * Math.sqrt(r2));
+        ha.ax += mb * dx * invR3;
+        ha.ay += mb * dy * invR3;
+        ha.az += mb * dz * invR3;
+        hb.ax -= ma * dx * invR3;
+        hb.ay -= ma * dy * invR3;
+        hb.az -= ma * dz * invR3;
+      }
+    }
+
+    // Star-halo Hernquist DM + central core anchor with Newton's 3rd-law reaction on each halo
+    for (let h = 0; h < hCount; h++) {
+      const halo = halos[h];
+      const hx = halo.x;
+      const hy = halo.y;
+      const hz = halo.z;
+      const gmDm = G * halo.mass;
+      const gmCore = G * halo.coreMass;
+      const aDm = halo.scaleRadius;
+      const epsDm2 = halo.epsDm * halo.epsDm;
+      const epsCore2 = halo.epsCore * halo.epsCore;
+      const invHaloMass = 1 / Math.max(1e-12, halo.mass + halo.coreMass);
+
+      let reactX = 0;
+      let reactY = 0;
+      let reactZ = 0;
+
+      for (let i = 0; i < n; i++) {
+        const i3 = i * 3;
+        const dx = pos[i3] - hx;
+        const dy = pos[i3 + 1] - hy;
+        const dz = pos[i3 + 2] - hz;
+        const r2 = dx * dx + dy * dy + dz * dz;
+        let factor = 0;
+
+        if (gmDm > 0) {
+          const r = Math.sqrt(r2 + epsDm2);
+          const denomDm = r + aDm;
+          factor += -gmDm / (denomDm * denomDm * r);
+        }
+        if (gmCore > 0) {
+          const rCore2 = r2 + epsCore2;
+          factor += -gmCore / (rCore2 * Math.sqrt(rCore2));
+        }
+
+        const axS = dx * factor;
+        const ayS = dy * factor;
+        const azS = dz * factor;
+        acc[i3] += axS;
+        acc[i3 + 1] += ayS;
+        acc[i3 + 2] += azS;
+
+        const m = mass[i];
+        reactX -= m * axS;
+        reactY -= m * ayS;
+        reactZ -= m * azS;
+      }
+
+      halo.ax += reactX * invHaloMass;
+      halo.ay += reactY * invHaloMass;
+      halo.az += reactZ * invHaloMass;
+    }
+  }
+
+  private collectDirectMassiveIndices(): void {
+    const list = this.directMassiveIndices;
+    list.length = 0;
+    const isCentralPM =
+      this.regime.solverMode === 'pm' &&
+      this.config.massDistribution === 'central-dominant';
+    if (isCentralPM && this.count > 0) {
+      list.push(0);
+    }
+    const type = this.type;
+    for (let i = 0; i < this.count && list.length < 16; i++) {
+      if (type[i] === 3 && !(isCentralPM && i === 0)) {
+        list.push(i);
       }
     }
   }
 
   private computeTotalAcceleration(): void {
     const n = this.count;
-    const isCentralPM =
-      this.regime.solverMode === 'pm' &&
-      this.config.massDistribution === 'central-dominant';
-
     if (this.regime.solverMode === 'direct') {
       this.computeDirectGravity();
-    } else if (isCentralPM) {
-      // Exclude dominant central body 0 from grid blurring and apply exact symmetric pair gravity
-      const m0 = this.mass[0];
-      this.mass[0] = 0;
-      this.pm.computeAccelerations(
-        this.pos,
-        this.mass,
-        n,
-        this.acc,
-        this.rho,
-        Math.max(1e-12, this.totalBaryonMass - m0)
-      );
-      this.mass[0] = m0;
-
-      const G = this.regime.G;
-      const eps = 0.03 * this.regime.radiusPhys;
-      const eps2 = eps * eps;
-      const pos = this.pos;
-      const acc = this.acc;
-      const mass = this.mass;
-      const x0 = pos[0];
-      const y0 = pos[1];
-      const z0 = pos[2];
-
-      acc[0] = 0;
-      acc[1] = 0;
-      acc[2] = 0;
-
-      for (let i = 1; i < n; i++) {
-        const i3 = i * 3;
-        const dx = x0 - pos[i3];
-        const dy = y0 - pos[i3 + 1];
-        const dz = z0 - pos[i3 + 2];
-        const r2 = dx * dx + dy * dy + dz * dz + eps2;
-        const invR3 = G / (r2 * Math.sqrt(r2));
-        const mi = mass[i];
-
-        acc[i3] += m0 * dx * invR3;
-        acc[i3 + 1] += m0 * dy * invR3;
-        acc[i3 + 2] += m0 * dz * invR3;
-
-        acc[0] -= mi * dx * invR3;
-        acc[1] -= mi * dy * invR3;
-        acc[2] -= mi * dz * invR3;
-      }
-    } else {
-      this.pm.computeAccelerations(
-        this.pos,
-        this.mass,
-        n,
-        this.acc,
-        this.rho,
-        this.totalBaryonMass
-      );
+      this.applyHaloForces(this.pos, this.mass, this.acc, n);
+      return;
     }
 
+    const isCentralPM = this.config.massDistribution === 'central-dominant';
+    this.collectDirectMassiveIndices();
+    const massiveList = this.directMassiveIndices;
+    const saved = this.savedMassiveMass;
+    saved.length = massiveList.length;
+
+    let excludedMass = 0;
+    for (let mIdx = 0; mIdx < massiveList.length; mIdx++) {
+      const k = massiveList[mIdx];
+      const mk = this.mass[k];
+      saved[mIdx] = mk;
+      excludedMass += mk;
+      this.mass[k] = 0;
+    }
+
+    this.pm.computeAccelerations(
+      this.pos,
+      this.mass,
+      n,
+      this.acc,
+      this.rho,
+      Math.max(1e-12, this.totalBaryonMass - excludedMass)
+    );
+
+    // Run P3M while massive/BH bodies have mass=0 so they are not double-counted
     if (this.shortRangeP3M && n > 1000 && n <= 25000) {
       this.p3m.applyCorrection(
         this.pos,
@@ -620,49 +1129,114 @@ export class GalaxySimulation {
       );
     }
 
-    const dmWeight = this.regime.dmWeight;
-    const coreWeight = this.regime.coreAnchorWeight;
-    if (dmWeight <= 0 && coreWeight <= 0) {
-      return;
+    // Restore massive/BH body masses and apply exact symmetric pairwise gravity (+ 1PN GR for BHs)
+    for (let mIdx = 0; mIdx < massiveList.length; mIdx++) {
+      this.mass[massiveList[mIdx]] = saved[mIdx];
     }
 
-    const G = this.regime.G;
-    const R = this.regime.radiusPhys;
-    const gmDm = G * dmWeight * this.config.darkMatterRatio * this.totalBaryonMass;
-    const aDm = 0.72 * R;
-    const epsDm = 0.25 * (R / 32);
+    if (massiveList.length > 0) {
+      const G = this.regime.G;
+      const R = this.regime.radiusPhys;
+      const pos = this.pos;
+      const vel = this.vel;
+      const acc = this.acc;
+      const mass = this.mass;
+      const type = this.type;
+      const useGR = this.relativisticGR;
+      const invC2 = useGR ? this.getInvC2() : 0;
 
-    const gmCore = G * coreWeight * 0.025 * this.totalBaryonMass;
-    const epsCore = 1.2 * (R / 32);
-    const epsCore2 = epsCore * epsCore;
-
-    const pos = this.pos;
-    const acc = this.acc;
-
-    for (let i = 0; i < n; i++) {
-      const i3 = i * 3;
-      const x = pos[i3];
-      const y = pos[i3 + 1];
-      const z = pos[i3 + 2];
-
-      const r2 = x * x + y * y + z * z;
-      let factor = 0;
-
-      if (gmDm > 0) {
-        const r = Math.sqrt(r2 + epsDm * epsDm);
-        const denomDm = r + aDm;
-        factor += -gmDm / (denomDm * denomDm * r);
+      for (let mIdx = 0; mIdx < massiveList.length; mIdx++) {
+        const k = massiveList[mIdx];
+        const k3 = k * 3;
+        acc[k3] = 0;
+        acc[k3 + 1] = 0;
+        acc[k3 + 2] = 0;
       }
 
-      if (gmCore > 0) {
-        const rCore2 = r2 + epsCore2;
-        factor += -gmCore / (rCore2 * Math.sqrt(rCore2));
-      }
+      for (let mIdx = 0; mIdx < massiveList.length; mIdx++) {
+        const k = massiveList[mIdx];
+        const k3 = k * 3;
+        const xk = pos[k3];
+        const yk = pos[k3 + 1];
+        const zk = pos[k3 + 2];
+        const vxk = vel[k3];
+        const vyk = vel[k3 + 1];
+        const vzk = vel[k3 + 2];
+        const mk = mass[k];
+        const isBH = type[k] === 3;
+        const eps = (isBH ? 0.005 : 0.03) * R;
+        const eps2 = eps * eps;
+        let akx = 0;
+        let aky = 0;
+        let akz = 0;
 
-      acc[i3] += x * factor;
-      acc[i3 + 1] += y * factor;
-      acc[i3 + 2] += z * factor;
+        for (let i = 0; i < n; i++) {
+          if (i === k) continue;
+          // Avoid double-counting pairs between two direct massive bodies
+          let earlierMassive = false;
+          for (let prev = 0; prev < mIdx; prev++) {
+            if (massiveList[prev] === i) {
+              earlierMassive = true;
+              break;
+            }
+          }
+          if (earlierMassive) continue;
+
+          const i3 = i * 3;
+          const dx = xk - pos[i3];
+          const dy = yk - pos[i3 + 1];
+          const dz = zk - pos[i3 + 2];
+          const r2 = dx * dx + dy * dy + dz * dz + eps2;
+          const r = Math.sqrt(r2);
+          const invR3 = G / (r2 * r);
+          const mi = mass[i];
+
+          acc[i3] += mk * dx * invR3;
+          acc[i3 + 1] += mk * dy * invR3;
+          acc[i3 + 2] += mk * dz * invR3;
+
+          akx -= mi * dx * invR3;
+          aky -= mi * dy * invR3;
+          akz -= mi * dz * invR3;
+
+          if (useGR && isBH) {
+            const vxi = vel[i3];
+            const vyi = vel[i3 + 1];
+            const vzi = vel[i3 + 2];
+            const rx = -dx; // x_i - x_k
+            const ry = -dy;
+            const rz = -dz;
+            const dvx = vxi - vxk;
+            const dvy = vyi - vyk;
+            const dvz = vzi - vzk;
+            const v2 = dvx * dvx + dvy * dvy + dvz * dvz;
+            const rDotV = rx * dvx + ry * dvy + rz * dvz;
+            const fac = mk * invR3 * invC2;
+            const rad = (4 * G * mk) / r - v2;
+            let grx = fac * (rad * rx + 4 * rDotV * dvx);
+            let gry = fac * (rad * ry + 4 * rDotV * dvy);
+            let grz = fac * (rad * rz + 4 * rDotV * dvz);
+            const gMag2 = grx * grx + gry * gry + grz * grz;
+            const maxG = 0.35 * ((G * mk) / r2);
+            if (gMag2 > maxG * maxG) {
+              const sc = maxG / Math.sqrt(gMag2);
+              grx *= sc;
+              gry *= sc;
+              grz *= sc;
+            }
+            acc[i3] += grx;
+            acc[i3 + 1] += gry;
+            acc[i3 + 2] += grz;
+          }
+        }
+
+        acc[k3] += akx;
+        acc[k3 + 1] += aky;
+        acc[k3 + 2] += akz;
+      }
     }
+
+    this.applyHaloForces(this.pos, this.mass, this.acc, n);
   }
 
   setTrailDurationFrac(frac: number): void {
@@ -963,13 +1537,31 @@ export class GalaxySimulation {
     z: number,
     outAcc: Float32Array,
     pmBgMass: number,
-    isCentral: boolean
+    isCentral: boolean,
+    selfIdx = -1
   ): number {
     const rho = this.pm.sampleForceAt(x, y, z, outAcc, pmBgMass);
     const G = this.regime.G;
     const R = this.regime.radiusPhys;
 
-    if (isCentral) {
+    // Exact direct gravity from central-dominant body 0 & all Black Holes
+    const massiveList = this.directMassiveIndices;
+    if (massiveList.length > 0) {
+      for (let mIdx = 0; mIdx < massiveList.length; mIdx++) {
+        const k = massiveList[mIdx];
+        if (k === selfIdx || k >= this.count) continue;
+        const k3 = k * 3;
+        const dx = this.pos[k3] - x;
+        const dy = this.pos[k3 + 1] - y;
+        const dz = this.pos[k3 + 2] - z;
+        const eps = (this.type[k] === 3 ? 0.005 : 0.03) * R;
+        const r2 = dx * dx + dy * dy + dz * dz + eps * eps;
+        const invR3 = (G * this.mass[k]) / (r2 * Math.sqrt(r2));
+        outAcc[0] += dx * invR3;
+        outAcc[1] += dy * invR3;
+        outAcc[2] += dz * invR3;
+      }
+    } else if (isCentral && selfIdx !== 0 && this.count > 0) {
       const dx = this.pos[0] - x;
       const dy = this.pos[1] - y;
       const dz = this.pos[2] - z;
@@ -981,31 +1573,50 @@ export class GalaxySimulation {
       outAcc[2] += dz * invR3;
     }
 
-    const dmWeight = this.regime.dmWeight;
-    const coreWeight = this.regime.coreAnchorWeight;
-    if (dmWeight > 0 || coreWeight > 0) {
-      const r2 = x * x + y * y + z * z;
+    // Live movable Hernquist DM halos + core anchors
+    const halos = this.halos;
+    for (let h = 0; h < halos.length; h++) {
+      const halo = halos[h];
+      const dx = x - halo.x;
+      const dy = y - halo.y;
+      const dz = z - halo.z;
+      const r2 = dx * dx + dy * dy + dz * dz;
       let factor = 0;
-      if (dmWeight > 0) {
-        const gmDm = G * dmWeight * this.config.darkMatterRatio * this.totalBaryonMass;
-        const aDm = 0.72 * R;
-        const epsDm = 0.25 * (R / 32);
-        const r = Math.sqrt(r2 + epsDm * epsDm);
-        const denom = r + aDm;
-        factor += -gmDm / (denom * denom * r);
+      if (halo.mass > 0) {
+        const r = Math.sqrt(r2 + halo.epsDm * halo.epsDm);
+        const denom = r + halo.scaleRadius;
+        factor += -(G * halo.mass) / (denom * denom * r);
       }
-      if (coreWeight > 0) {
-        const gmCore = G * coreWeight * 0.025 * this.totalBaryonMass;
-        const epsCore = 1.2 * (R / 32);
-        const rCore2 = r2 + epsCore * epsCore;
-        factor += -gmCore / (rCore2 * Math.sqrt(rCore2));
+      if (halo.coreMass > 0) {
+        const rCore2 = r2 + halo.epsCore * halo.epsCore;
+        factor += -(G * halo.coreMass) / (rCore2 * Math.sqrt(rCore2));
       }
-      outAcc[0] += x * factor;
-      outAcc[1] += y * factor;
-      outAcc[2] += z * factor;
+      outAcc[0] += dx * factor;
+      outAcc[1] += dy * factor;
+      outAcc[2] += dz * factor;
     }
 
     return rho;
+  }
+
+  private kickHalos(dt: number): void {
+    const halos = this.halos;
+    for (let h = 0; h < halos.length; h++) {
+      const halo = halos[h];
+      halo.vx += dt * halo.ax;
+      halo.vy += dt * halo.ay;
+      halo.vz += dt * halo.az;
+    }
+  }
+
+  private driftHalos(dt: number): void {
+    const halos = this.halos;
+    for (let h = 0; h < halos.length; h++) {
+      const halo = halos[h];
+      halo.x += dt * halo.vx;
+      halo.y += dt * halo.vy;
+      halo.z += dt * halo.vz;
+    }
   }
 
   private applyCoolingAndStarburst(dtPhys: number): void {
@@ -1097,8 +1708,111 @@ export class GalaxySimulation {
     const acc = this.acc;
     const vFloor = 0.08 * (this.regime.radiusPhys / Math.max(1e-6, this.regime.tDyn));
     const vFloorSq = vFloor * vFloor;
+    this.lastStepDt = dtPhys;
 
     if (this.regime.solverMode === 'direct') {
+      if (n <= 128) {
+        // High-precision Float64 4th-order Symplectic Yoshida-4 Integrator
+        this.syncExternalEditsToFloat64();
+        const p64 = this.pos64;
+        const v64 = this.vel64;
+        const a64 = this.acc64;
+        const n3 = n * 3;
+
+        let maxKappa = 0;
+        if (this.adaptiveTimestep) {
+          for (let i = 0; i < n; i++) {
+            const i3 = i * 3;
+            const k = this.computeTurningParam(
+              v64[i3],
+              v64[i3 + 1],
+              v64[i3 + 2],
+              a64[i3],
+              a64[i3 + 1],
+              a64[i3 + 2],
+              dtPhys,
+              vFloorSq
+            );
+            if (k > maxKappa) maxKappa = k;
+          }
+        }
+
+        const maxSub = n <= 64 ? 64 : 24;
+        const subdivisions = this.adaptiveTimestep
+          ? clamp(Math.ceil(maxKappa / 0.045), 1, maxSub)
+          : 1;
+        this.lastAdaptiveFactor = subdivisions;
+        const subDt = dtPhys / subdivisions;
+        const k1 = YOSHIDA_C1 * subDt;
+        const d1 = YOSHIDA_W1 * subDt;
+        const k2 = YOSHIDA_C2 * subDt;
+        const d2 = YOSHIDA_W0 * subDt;
+
+        for (let s = 0; s < subdivisions; s++) {
+          // Stage 1: Kick(c1) -> Drift(d1) -> Force
+          for (let i = 0; i < n3; i++) {
+            v64[i] += k1 * a64[i];
+            p64[i] += d1 * v64[i];
+          }
+          this.kickHalos(k1);
+          this.driftHalos(d1);
+          this.computeDirectGravity64();
+
+          // Stage 2: Kick(c2) -> Drift(d2) -> Force
+          for (let i = 0; i < n3; i++) {
+            v64[i] += k2 * a64[i];
+            p64[i] += d2 * v64[i];
+          }
+          this.kickHalos(k2);
+          this.driftHalos(d2);
+          this.computeDirectGravity64();
+
+          // Stage 3: Kick(c2) -> Drift(d1) -> Force -> Kick(c1)
+          for (let i = 0; i < n3; i++) {
+            v64[i] += k2 * a64[i];
+            p64[i] += d1 * v64[i];
+          }
+          this.kickHalos(k2);
+          this.driftHalos(d1);
+          this.computeDirectGravity64();
+
+          for (let i = 0; i < n3; i++) {
+            v64[i] += k1 * a64[i];
+          }
+          this.kickHalos(k1);
+
+          this.flushFromFloat64();
+          if (this.regime.coolingWeight > 0 && this.config.gasCooling > 0.001) {
+            this.applyCoolingAndStarburst(subDt);
+            for (let i = 0; i < n3; i++) v64[i] = vel[i];
+          }
+
+          this.timeValue += subDt;
+          this.stepCounter++;
+
+          let stepTurn = 0;
+          for (let i = 0; i < this.trailTrackedCount; i++) {
+            const b3 = this.trailIndices[i] * 3;
+            const k = this.computeTurningParam(
+              v64[b3],
+              v64[b3 + 1],
+              v64[b3 + 2],
+              a64[b3],
+              a64[b3 + 1],
+              a64[b3 + 2],
+              subDt,
+              vFloorSq
+            );
+            if (k > stepTurn) stepTurn = k;
+          }
+          this.maybeRecordTrailSample(stepTurn, activeTrailDur);
+        }
+        if (this.mergersEnabled && this.count > 1) {
+          this.resolveMergers(dtPhys);
+        }
+        return;
+      }
+
       let maxKappa = 0;
       if (this.adaptiveTimestep) {
         for (let i = 0; i < n; i++) {
@@ -1117,7 +1831,7 @@ export class GalaxySimulation {
         }
       }
 
-      const maxSub = n <= 64 ? 16 : 6;
+      const maxSub = 8;
       const subdivisions = this.adaptiveTimestep
         ? clamp(Math.ceil(maxKappa / 0.08), 1, maxSub)
         : 1;
@@ -1129,13 +1843,16 @@ export class GalaxySimulation {
         for (let i = 0; i < n * 3; i++) {
           vel[i] += halfSubDt * acc[i];
         }
+        this.kickHalos(halfSubDt);
         for (let i = 0; i < n * 3; i++) {
           pos[i] += subDt * vel[i];
         }
+        this.driftHalos(subDt);
         this.computeTotalAcceleration();
         for (let i = 0; i < n * 3; i++) {
           vel[i] += halfSubDt * acc[i];
         }
+        this.kickHalos(halfSubDt);
 
         this.applyCoolingAndStarburst(subDt);
         this.timeValue += subDt;
@@ -1158,36 +1875,39 @@ export class GalaxySimulation {
         }
         this.maybeRecordTrailSample(stepTurn, activeTrailDur);
       }
-      if (this.mergersEnabled && this.count > 1 && this.count <= 128) {
-        this.resolveMergers();
-      }
       return;
     }
 
-    // PM Mode: single 3D FFT step + local per-particle sub-cycling for fast-curving bodies
+    // PM Mode: single 3D FFT step + live moving halos + local per-particle sub-cycling
     const halfDt = 0.5 * dtPhys;
     for (let i = 0; i < n * 3; i++) {
       vel[i] += halfDt * acc[i];
     }
+    this.kickHalos(halfDt);
     for (let i = 0; i < n * 3; i++) {
       pos[i] += dtPhys * vel[i];
     }
+    this.driftHalos(dtPhys);
     this.computeTotalAcceleration();
     for (let i = 0; i < n * 3; i++) {
       vel[i] += halfDt * acc[i];
     }
+    this.kickHalos(halfDt);
 
     let maxSub = 1;
     let maxKappaTracked = 0;
     if (this.adaptiveTimestep) {
       const isCentral = this.config.massDistribution === 'central-dominant';
-      const pmBgMass = isCentral
-        ? Math.max(1e-12, this.totalBaryonMass - this.mass[0])
-        : this.totalBaryonMass;
+      let excludedMass = 0;
+      for (let mIdx = 0; mIdx < this.directMassiveIndices.length; mIdx++) {
+        excludedMass += this.mass[this.directMassiveIndices[mIdx]];
+      }
+      const pmBgMass = Math.max(1e-12, this.totalBaryonMass - excludedMass);
       const subAcc = this.subAccScratch;
 
       for (let i = 0; i < n; i++) {
         if (isCentral && i === 0) continue;
+        if (this.type[i] === 3) continue;
         const i3 = i * 3;
         const vx1 = vel[i3];
         const vy1 = vel[i3 + 1];
@@ -1229,7 +1949,8 @@ export class GalaxySimulation {
             pz,
             subAcc,
             pmBgMass,
-            isCentral
+            isCentral,
+            i
           );
           let vx = vxHalf - halfDt * subAcc[0];
           let vy = vyHalf - halfDt * subAcc[1];
@@ -1251,7 +1972,8 @@ export class GalaxySimulation {
               pz,
               subAcc,
               pmBgMass,
-              isCentral
+              isCentral,
+              i
             );
             vx += halfSub * subAcc[0];
             vy += halfSub * subAcc[1];
@@ -1278,15 +2000,16 @@ export class GalaxySimulation {
     this.stepCounter++;
     this.maybeRecordTrailSample(maxKappaTracked, activeTrailDur);
     if (this.mergersEnabled && this.count > 1 && this.count <= 128) {
-      this.resolveMergers();
+      this.resolveMergers(dtPhys);
     }
   }
 
   /**
    * Combines stars & black holes within `mergeRadiusKpc` (converted to `regime.lengthUnit`)
+   * using continuous swept-segment closest approach across `dtWindow`,
    * conserving mass, linear momentum, center of mass, and Black Hole identity.
    */
-  resolveMergers(): number {
+  resolveMergers(dtWindow?: number): number {
     if (this.count < 2) return 0;
     const prevCount = this.count;
     const rMerge = Math.max(
@@ -1306,7 +2029,8 @@ export class GalaxySimulation {
       prevCount,
       this.regime.radiusPhys,
       rMerge,
-      this.totalBaryonMass
+      this.totalBaryonMass,
+      dtWindow ?? this.lastStepDt
     );
     if (!res) return 0;
 
@@ -1349,7 +2073,12 @@ export class GalaxySimulation {
         mappedSel >= 0 && mappedSel < this.count ? mappedSel : null;
     }
 
-    if (this.count <= 512) {
+    this.float64Count = 0;
+    if (this.regime.solverMode === 'direct' && this.count <= 128) {
+      this.resetFloat64FromCurrent();
+      this.computeDirectGravity64();
+      this.flushFromFloat64();
+    } else if (this.count <= 512) {
       this.computeTotalAcceleration();
     }
     if (this.count <= 2000) {
@@ -1364,6 +2093,7 @@ export class GalaxySimulation {
         this.massSampleScratch.subarray(0, sampleCount)
       );
     }
+    this.rebuildMassRenderCaches();
     return res.mergedPairs;
   }
 
@@ -1386,9 +2116,11 @@ export class GalaxySimulation {
     energyDriftPct: number;
   } {
     const n = this.count;
-    const pos = this.pos;
-    const vel = this.vel;
-    const mass = this.mass;
+    const use64 =
+      this.regime.solverMode === 'direct' && n <= 128 && this.float64Count === n;
+    const pos: ArrayLike<number> = use64 ? this.pos64 : this.pos;
+    const vel: ArrayLike<number> = use64 ? this.vel64 : this.vel;
+    const mass: ArrayLike<number> = use64 ? this.mass64 : this.mass;
     const G = this.regime.G;
     const R = this.regime.radiusPhys;
     const eps2 = this.getDirectSofteningSq();
@@ -1457,26 +2189,47 @@ export class GalaxySimulation {
       pe = peSample * pairScale;
     }
 
-    const dmWeight = this.regime.dmWeight;
-    const coreWeight = this.regime.coreAnchorWeight;
-    if (dmWeight > 0 || coreWeight > 0) {
-      const gmDm = G * dmWeight * this.config.darkMatterRatio * this.totalBaryonMass;
-      const aDm = 0.72 * R;
-      const epsDm = 0.25 * (R / 32);
-      const gmCore = G * coreWeight * 0.025 * this.totalBaryonMass;
-      const epsCore = 1.2 * (R / 32);
+    const halos = this.halos;
+    if (halos.length > 0) {
+      for (let h = 0; h < halos.length; h++) {
+        const halo = halos[h];
+        const mH = halo.mass + halo.coreMass;
+        ke += 0.5 * mH * (halo.vx * halo.vx + halo.vy * halo.vy + halo.vz * halo.vz);
+      }
+      for (let a = 0; a < halos.length; a++) {
+        const ha = halos[a];
+        const ma = ha.mass + ha.coreMass;
+        for (let b = a + 1; b < halos.length; b++) {
+          const hb = halos[b];
+          const mb = hb.mass + hb.coreMass;
+          const dx = hb.x - ha.x;
+          const dy = hb.y - ha.y;
+          const dz = hb.z - ha.z;
+          const soft = 0.45 * (ha.scaleRadius + hb.scaleRadius);
+          pe -= (G * ma * mb) / Math.sqrt(dx * dx + dy * dy + dz * dz + soft * soft);
+        }
+      }
       const extStride = Math.max(1, Math.floor(n / 1024));
       let extSum = 0;
       let extMass = 0;
       for (let i = 0; i < n; i += extStride) {
         const i3 = i * 3;
-        const r2 = pos[i3] * pos[i3] + pos[i3 + 1] * pos[i3 + 1] + pos[i3 + 2] * pos[i3 + 2];
+        const px = pos[i3];
+        const py = pos[i3 + 1];
+        const pz = pos[i3 + 2];
         let phi = 0;
-        if (gmDm > 0) {
-          phi -= gmDm / (Math.sqrt(r2 + epsDm * epsDm) + aDm);
-        }
-        if (gmCore > 0) {
-          phi -= gmCore / Math.sqrt(r2 + epsCore * epsCore);
+        for (let h = 0; h < halos.length; h++) {
+          const halo = halos[h];
+          const dx = px - halo.x;
+          const dy = py - halo.y;
+          const dz = pz - halo.z;
+          const r2 = dx * dx + dy * dy + dz * dz;
+          if (halo.mass > 0) {
+            phi -= (G * halo.mass) / (Math.sqrt(r2 + halo.epsDm * halo.epsDm) + halo.scaleRadius);
+          }
+          if (halo.coreMass > 0) {
+            phi -= (G * halo.coreMass) / Math.sqrt(r2 + halo.epsCore * halo.epsCore);
+          }
         }
         extSum += mass[i] * phi;
         extMass += mass[i];
@@ -1554,9 +2307,9 @@ export class GalaxySimulation {
       Math.floor(MAX_RENDER_TRAIL_SEGMENTS / Math.max(1, drawnBodies))
     );
     const useDecimation = activeSegCount > maxSegsPerBody;
-    let emitList: number[] | null = null;
+    let emitCount = 0;
+    const emitList = this.emitListScratch;
     if (useDecimation) {
-      emitList = [];
       const tailExact = Math.min(
         activeSegCount,
         Math.floor(maxSegsPerBody * 0.25)
@@ -1569,22 +2322,22 @@ export class GalaxySimulation {
       let lastKept = -1;
       for (let s = startS; s < exactStartS; s++) {
         const idx = (oldestSlot + s) % ringLen;
-        const remainBudget = maxSegsPerBody - emitList.length - tailExact;
+        const remainBudget = maxSegsPerBody - emitCount - tailExact;
         const mustKeep =
           s === startS ||
           s - lastKept >= stepStride ||
           (this.trailIsBonus[idx] === 1 && remainBudget > Math.ceil((exactStartS - s) / stepStride));
-        if (mustKeep && emitList.length < maxSegsPerBody - tailExact) {
-          emitList.push(s);
+        if (mustKeep && emitCount < maxSegsPerBody - tailExact) {
+          emitList[emitCount++] = s;
           lastKept = s;
         }
       }
       for (let s = exactStartS; s < samples; s++) {
-        emitList.push(s);
+        emitList[emitCount++] = s;
       }
     }
 
-    const emitEnd = emitList ? emitList.length - 1 : samples - 1;
+    const emitEnd = useDecimation ? emitCount - 1 : samples - 1;
     let vCount = 0;
 
     for (let b = 0; b < tracked; b++) {
@@ -1622,9 +2375,9 @@ export class GalaxySimulation {
         ? Math.max(this.trailBodySpawnTime[b], this.selectedFollowSince)
         : this.trailBodySpawnTime[b];
 
-      for (let k = emitList ? 0 : startS; k < emitEnd; k++) {
-        const s0 = emitList ? emitList[k] : k;
-        const s1 = emitList ? emitList[k + 1] : k + 1;
+      for (let k = useDecimation ? 0 : startS; k < emitEnd; k++) {
+        const s0 = useDecimation ? emitList[k] : k;
+        const s1 = useDecimation ? emitList[k + 1] : k + 1;
         const idx0 = (oldestSlot + s0) % ringLen;
         const idx1 = (oldestSlot + s1) % ringLen;
         const t0 = this.trailTimes[idx0];
@@ -1791,115 +2544,66 @@ export class GalaxySimulation {
     const n = this.count;
     const pos = this.pos;
     const vel = this.vel;
-    const mass = this.mass;
     const rho = this.rho;
     const type = this.type;
     const ign = this.ignition;
     const burst = this.starburst;
     const sizeFactor = this.sizeFactor;
-    const invRefRho = 1 / Math.max(1e-12, this.refRho);
-    const R = this.regime.radiusPhys;
+    const massLum = this.massLumBoost;
+    const massT = this.massColorT;
+    const dRhoScale = (2.5 / Math.max(1e-12, this.refRho));
+    const logDensityScale = 0.52 * Math.LOG10E;
+    const invCoreR = 1 / (0.4 * this.regime.radiusPhys);
     const isStellar = this.regime.kind === 'stellar';
     const velToKmS = this.regime.velToKmS;
-    const avgMass = this.totalBaryonMass / n;
     const isCentral = this.config.massDistribution === 'central-dominant';
 
-    const logMin = Math.log10(Math.max(1e-18, this.massSummary.min));
-    const logMax = Math.log10(Math.max(1e-18, this.massSummary.max));
-    const invLogSpan = logMax - logMin > 1e-6 ? 1 / (logMax - logMin) : 0;
+    if (colorMode === 'physical') {
+      for (let i = 0; i < n; i++) {
+        const i3 = i * 3;
+        const o7 = i * 7;
+        const x = pos[i3];
+        const y = pos[i3 + 1];
+        const z = pos[i3 + 2];
 
-    const cdx = cameraDir[0];
-    const cdy = cameraDir[1];
-    const cdz = cameraDir[2];
-    const hasSelVel =
-      this.selectedBodyIdx !== null &&
-      this.selectedBodyIdx >= 0 &&
-      this.selectedBodyIdx < n;
-    const rvx = hasSelVel ? vel[this.selectedBodyIdx! * 3] : 0;
-    const rvy = hasSelVel ? vel[this.selectedBodyIdx! * 3 + 1] : 0;
-    const rvz = hasSelVel ? vel[this.selectedBodyIdx! * 3 + 2] : 0;
+        out[o7] = x;
+        out[o7 + 1] = y;
+        out[o7 + 2] = z;
 
-    for (let i = 0; i < n; i++) {
-      const i3 = i * 3;
-      const o7 = i * 7;
+        const pType = type[i];
+        let r: number;
+        let g: number;
+        let b: number;
+        let size = sizeFactor[i];
 
-      const x = pos[i3];
-      const y = pos[i3 + 1];
-      const z = pos[i3 + 2];
-
-      out[o7] = x;
-      out[o7 + 1] = y;
-      out[o7 + 2] = z;
-
-      const pType = type[i];
-      const densityLog = clamp(
-        Math.log10(1 + rho[i] * invRefRho * 2.5) * 0.52,
-        0,
-        1.4
-      );
-      const bVal = burst[i];
-      const iVal = ign[i];
-      const relMass = mass[i] / Math.max(1e-18, avgMass);
-      const massLumBoost = clamp(Math.pow(relMass, 0.22), 0.78, 1.65);
-
-      let r = 1;
-      let g = 1;
-      let b = 1;
-      let size = sizeFactor[i];
-
-      if (colorMode === 'mass') {
-        const t =
-          invLogSpan > 0
-            ? clamp(
-                (Math.log10(Math.max(1e-18, mass[i])) - logMin) * invLogSpan,
-                0,
-                1
-              )
-            : 0.5;
-        if (t < 0.5) {
-          const u = t * 2;
-          // Cool violet -> sky cyan
-          r = 0.52 - 0.1 * u;
-          g = 0.34 + 0.52 * u;
-          b = 0.92 + 0.2 * u;
-        } else {
-          const u = (t - 0.5) * 2;
-          // Sky cyan -> golden-white massive giants
-          r = 0.42 + 1.04 * u;
-          g = 0.86 + 0.46 * u;
-          b = 1.12 - 0.44 * u + 0.82 * Math.pow(u, 3);
-        }
-        const lum = 0.8 + 0.7 * t;
-        r *= lum;
-        g *= lum;
-        b *= lum;
-      } else if (colorMode === 'physical') {
         if (isCentral && i === 0) {
           r = 1.55;
           g = 1.28;
           b = 0.74;
         } else if (isStellar) {
+          const lum = 1.25 * massLum[i];
           const pal = STELLAR_PALETTE[i % STELLAR_PALETTE.length];
-          r = pal[0] * 1.25 * massLumBoost;
-          g = pal[1] * 1.25 * massLumBoost;
-          b = pal[2] * 1.25 * massLumBoost;
+          r = pal[0] * lum;
+          g = pal[1] * lum;
+          b = pal[2] * lum;
           size *= 1.45;
         } else if (pType === 1) {
-          const coreHeat = clamp(
-            1 - Math.sqrt(x * x + y * y + z * z) / (0.4 * R),
-            0,
-            1
-          );
-          r = (1.0 + 0.25 * coreHeat) * massLumBoost;
-          g = (0.74 + 0.16 * coreHeat) * massLumBoost;
-          b = (0.44 + 0.22 * coreHeat) * massLumBoost;
+          const lum = massLum[i];
+          const coreHeat = clamp(1 - Math.sqrt(x * x + y * y + z * z) * invCoreR, 0, 1);
+          r = (1.0 + 0.25 * coreHeat) * lum;
+          g = (0.74 + 0.16 * coreHeat) * lum;
+          b = (0.44 + 0.22 * coreHeat) * lum;
           size *= 1.05 + 0.25 * coreHeat;
         } else if (pType === 2) {
-          r = 0.56 * massLumBoost;
-          g = 0.65 * massLumBoost;
-          b = 0.88 * massLumBoost;
+          const lum = massLum[i];
+          r = 0.56 * lum;
+          g = 0.65 * lum;
+          b = 0.88 * lum;
           size *= 0.72;
         } else {
+          const iVal = ign[i];
+          const bVal = burst[i];
+          const densityLog = clamp(Math.log(1 + rho[i] * dRhoScale) * logDensityScale, 0, 1.4);
           const cloudWeight = 1 - iVal;
           const armEnergy = clamp(bVal * 1.45 + densityLog * 0.42, 0, 1.3);
 
@@ -1912,25 +2616,51 @@ export class GalaxySimulation {
           const starG = 0.74 + 0.14 * iVal - 0.18 * h2Knot + 0.26 * armEnergy;
           const starB = 1.08 - 0.22 * iVal + 0.15 * h2Knot + 0.25 * armEnergy;
 
-          r = nebR * cloudWeight + starR * iVal;
-          g = nebG * cloudWeight + starG * iVal;
-          b = nebB * cloudWeight + starB * iVal;
-
           const lum =
-            (0.55 + 0.45 * iVal + 0.65 * bVal + 0.2 * densityLog) * massLumBoost;
-          r *= lum;
-          g *= lum;
-          b *= lum;
+            (0.55 + 0.45 * iVal + 0.65 * bVal + 0.2 * densityLog) * massLum[i];
+          r = (nebR * cloudWeight + starR * iVal) * lum;
+          g = (nebG * cloudWeight + starG * iVal) * lum;
+          b = (nebB * cloudWeight + starB * iVal) * lum;
           size *= 0.88 + 0.6 * bVal + 0.3 * cloudWeight;
         }
-      } else if (colorMode === 'doppler') {
+
+        out[o7 + 3] = r;
+        out[o7 + 4] = g;
+        out[o7 + 5] = b;
+        out[o7 + 6] = pType === 3 ? -Math.max(4.4, size) : size;
+      }
+      return;
+    }
+
+    if (colorMode === 'doppler') {
+      const cdx = cameraDir[0];
+      const cdy = cameraDir[1];
+      const cdz = cameraDir[2];
+      const hasSelVel =
+        this.selectedBodyIdx !== null &&
+        this.selectedBodyIdx >= 0 &&
+        this.selectedBodyIdx < n;
+      const rvx = hasSelVel ? vel[this.selectedBodyIdx! * 3] : 0;
+      const rvy = hasSelVel ? vel[this.selectedBodyIdx! * 3 + 1] : 0;
+      const rvz = hasSelVel ? vel[this.selectedBodyIdx! * 3 + 2] : 0;
+      const invVNorm = 1 / (isStellar ? 25 : this.regime.kind === 'cluster' ? 12 : 260);
+
+      for (let i = 0; i < n; i++) {
+        const i3 = i * 3;
+        const o7 = i * 7;
+        out[o7] = pos[i3];
+        out[o7 + 1] = pos[i3 + 1];
+        out[o7 + 2] = pos[i3 + 2];
+
         const vx = vel[i3] - rvx;
         const vy = vel[i3 + 1] - rvy;
         const vz = vel[i3 + 2] - rvz;
         const vLos = (vx * cdx + vy * cdy + vz * cdz) * velToKmS;
-        const vNormScale = isStellar ? 25 : this.regime.kind === 'cluster' ? 12 : 260;
-        const norm = clamp(vLos / vNormScale, -1, 1);
+        const norm = clamp(vLos * invVNorm, -1, 1);
 
+        let r: number;
+        let g: number;
+        let b: number;
         if (norm < 0) {
           const t = -norm;
           r = 0.88 - 0.64 * t;
@@ -1942,12 +2672,64 @@ export class GalaxySimulation {
           g = 0.88 - 0.55 * t;
           b = 0.85 - 0.68 * t;
         }
-        const lum = isStellar ? 1.25 : 0.72 + 0.4 * densityLog;
-        r *= lum;
-        g *= lum;
-        b *= lum;
-      } else if (colorMode === 'density') {
+        const lum = isStellar
+          ? 1.25
+          : 0.72 + 0.4 * clamp(Math.log(1 + rho[i] * dRhoScale) * logDensityScale, 0, 1.4);
+        out[o7 + 3] = r * lum;
+        out[o7 + 4] = g * lum;
+        out[o7 + 5] = b * lum;
+        const sz = sizeFactor[i];
+        out[o7 + 6] = type[i] === 3 ? -Math.max(4.4, sz) : sz;
+      }
+      return;
+    }
+
+    if (colorMode === 'mass') {
+      for (let i = 0; i < n; i++) {
+        const i3 = i * 3;
+        const o7 = i * 7;
+        out[o7] = pos[i3];
+        out[o7 + 1] = pos[i3 + 1];
+        out[o7 + 2] = pos[i3 + 2];
+
+        const t = massT[i];
+        let r: number;
+        let g: number;
+        let b: number;
+        if (t < 0.5) {
+          const u = t * 2;
+          r = 0.52 - 0.1 * u;
+          g = 0.34 + 0.52 * u;
+          b = 0.92 + 0.2 * u;
+        } else {
+          const u = (t - 0.5) * 2;
+          r = 0.42 + 1.04 * u;
+          g = 0.86 + 0.46 * u;
+          b = 1.12 - 0.44 * u + 0.82 * u * u * u;
+        }
+        const lum = 0.8 + 0.7 * t;
+        out[o7 + 3] = r * lum;
+        out[o7 + 4] = g * lum;
+        out[o7 + 5] = b * lum;
+        const sz = sizeFactor[i];
+        out[o7 + 6] = type[i] === 3 ? -Math.max(4.4, sz) : sz;
+      }
+      return;
+    }
+
+    if (colorMode === 'density') {
+      for (let i = 0; i < n; i++) {
+        const i3 = i * 3;
+        const o7 = i * 7;
+        out[o7] = pos[i3];
+        out[o7 + 1] = pos[i3 + 1];
+        out[o7 + 2] = pos[i3 + 2];
+
+        const densityLog = clamp(Math.log(1 + rho[i] * dRhoScale) * logDensityScale, 0, 1.4);
         const d = clamp(densityLog * 0.88, 0, 1);
+        let r: number;
+        let g: number;
+        let b: number;
         if (d < 0.35) {
           const t = d / 0.35;
           r = 0.16 + 0.56 * t;
@@ -1964,31 +2746,48 @@ export class GalaxySimulation {
           g = 0.68 + 0.65 * t;
           b = 0.35 + 0.95 * t;
         }
-        size *= 0.85 + 0.55 * d;
-      } else {
-        if (pType === 0) {
-          r = 0.38;
-          g = 0.82;
-          b = 1.18;
-        } else if (pType === 1) {
-          r = 1.15;
-          g = 0.78;
-          b = 0.32;
-        } else {
-          r = 0.74;
-          g = 0.52;
-          b = 1.05;
-        }
-        const lum = isStellar ? 1.2 : 0.72 + 0.35 * densityLog;
-        r *= lum;
-        g *= lum;
-        b *= lum;
+        out[o7 + 3] = r;
+        out[o7 + 4] = g;
+        out[o7 + 5] = b;
+        const sz = sizeFactor[i] * (0.85 + 0.55 * d);
+        out[o7 + 6] = type[i] === 3 ? -Math.max(4.4, sz) : sz;
       }
+      return;
+    }
 
-      out[o7 + 3] = r;
-      out[o7 + 4] = g;
-      out[o7 + 5] = b;
-      out[o7 + 6] = pType === 3 ? -Math.max(4.4, size) : size;
+    // populations mode
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const o7 = i * 7;
+      out[o7] = pos[i3];
+      out[o7 + 1] = pos[i3 + 1];
+      out[o7 + 2] = pos[i3 + 2];
+
+      const pType = type[i];
+      let r: number;
+      let g: number;
+      let b: number;
+      if (pType === 0) {
+        r = 0.38;
+        g = 0.82;
+        b = 1.18;
+      } else if (pType === 1) {
+        r = 1.15;
+        g = 0.78;
+        b = 0.32;
+      } else {
+        r = 0.74;
+        g = 0.52;
+        b = 1.05;
+      }
+      const lum = isStellar
+        ? 1.2
+        : 0.72 + 0.35 * clamp(Math.log(1 + rho[i] * dRhoScale) * logDensityScale, 0, 1.4);
+      out[o7 + 3] = r * lum;
+      out[o7 + 4] = g * lum;
+      out[o7 + 5] = b * lum;
+      const sz = sizeFactor[i];
+      out[o7 + 6] = pType === 3 ? -Math.max(4.4, sz) : sz;
     }
   }
 
