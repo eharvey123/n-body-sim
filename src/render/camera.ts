@@ -143,7 +143,8 @@ export class OrbitCamera {
     const minD = this.lockedTarget
       ? Math.max(1e-5, this.scaleRadius * 0.0001)
       : this.scaleRadius * 0.14;
-    const maxD = this.scaleRadius * 8.5;
+    // Unbounded zoom-out (guarded only against float32 projection overflow)
+    const maxD = 1e15;
     this.targetDistance = clamp(this.targetDistance * scaleFactor, minD, maxD);
   }
 
@@ -161,7 +162,7 @@ export class OrbitCamera {
     const uz = cosE;
 
     const scale = this.distance * 0.0014;
-    const maxPan = this.scaleRadius * 1.8;
+    const maxPan = Math.max(this.scaleRadius * 1.8, this.distance * 2.0);
     this.targetCenter[0] = clamp(
       this.targetCenter[0] - (rx * dxScreen - ux * dyScreen) * scale,
       -maxPan,
@@ -187,7 +188,11 @@ export class OrbitCamera {
     const alpha = 1 - Math.exp(-dtSeconds * 8.5);
     this.azimuth += (this.targetAzimuth - this.azimuth) * alpha;
     this.elevation += (this.targetElevation - this.elevation) * alpha;
-    this.distance += (this.targetDistance - this.distance) * alpha;
+    if (this.distance > 1e-9 && this.targetDistance > 1e-9) {
+      this.distance *= Math.pow(this.targetDistance / this.distance, alpha);
+    } else {
+      this.distance += (this.targetDistance - this.distance) * alpha;
+    }
     if (this.lockedTarget) {
       this.targetCenter[0] = this.lockedTarget[0];
       this.targetCenter[1] = this.lockedTarget[1];
@@ -271,10 +276,13 @@ export class OrbitCamera {
     v[15] = 1;
 
     const fovY = (48 * Math.PI) / 180;
-    const near = Math.max(
-      1e-6,
-      Math.min(this.distance * 0.05, this.scaleRadius * 0.01)
-    );
+    const near =
+      this.distance > this.scaleRadius * 5
+        ? Math.max(this.scaleRadius * 0.01, this.distance * 0.002)
+        : Math.max(
+            1e-6,
+            Math.min(this.distance * 0.05, this.scaleRadius * 0.01)
+          );
     const far = Math.max(100, this.scaleRadius * 60, this.distance * 30);
     const f = 1 / Math.tan(fovY * 0.5);
     const nf = 1 / (near - far);
@@ -375,7 +383,7 @@ export class OrbitCamera {
     const dy = wy - ty;
     const dz = wz - tz;
     const dist = Math.hypot(dx, dy, dz);
-    const maxR = 3.5 * this.scaleRadius;
+    const maxR = Math.max(3.5 * this.scaleRadius, this.distance * 2.5);
     if (dist > maxR && dist > 1e-6) {
       const s = maxR / dist;
       wx = tx + dx * s;

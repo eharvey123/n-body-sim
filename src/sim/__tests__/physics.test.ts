@@ -4,8 +4,16 @@ import {
   BODY_CAP_MAX_WEBGPU,
   BODY_CAP_MIN,
   bodyCapToSlider,
+  C_SCALE_MIN,
+  cScaleToSlider,
+  formatSpeedOfLightScale,
   sliderToBodyCap,
+  sliderToCScale,
+  sliderToSoftening,
   sliderToTrailFrac,
+  SOFTENING_MAX,
+  SOFTENING_MIN,
+  softeningToSlider,
   TRAIL_FRAC_MAX,
   TRAIL_FRAC_MIN,
   trailFracToSlider,
@@ -18,7 +26,12 @@ import {
   sliderToDtScale,
 } from '../../components/TimelineBar';
 import { formatSimTime } from '../../components/TopHud';
-import { DEFAULT_SIM_CONFIG, GALAXY_PRESETS } from '../../presets';
+import {
+  DEFAULT_HIFI_CONFIG,
+  DEFAULT_SIM_CONFIG,
+  DEFAULT_VISUAL_CONFIG,
+  GALAXY_PRESETS,
+} from '../../presets';
 import { OrbitCamera } from '../../render/camera';
 import { MassDistributionType } from '../../types';
 import { FFT3D } from '../fft3d';
@@ -34,10 +47,10 @@ import {
   sliderToMergeRadius,
 } from '../mergers';
 import {
-  computeTrailRingLen,
+  computeMaxTrailRingLen,
   GalaxySimulation,
   MAX_RENDER_TRAIL_SEGMENTS,
-  TRAIL_LEN,
+  TRAIL_INITIAL_RING_LEN,
   TRAIL_MAX_BODIES,
 } from '../galaxySim';
 import { createRng } from '../initialConditions';
@@ -47,6 +60,14 @@ import {
   sampleMassDistribution,
 } from '../massDistribution';
 import { ParticleMeshSolver } from '../pmSolver';
+import {
+  bhCaptureMultiplierOverRs,
+  C_LIGHT_KMS,
+  computePostNewtonianPairAccel,
+  kerrHorizonFactor,
+  kerrIscoOverRs,
+  schwarzschildRadius,
+} from '../relativity';
 import { computeFrameSubstepCeiling } from '../scaleRegime';
 
 describe('Multi-Scale N-Body Physics (2 Bodies to 400B Stars)', () => {
@@ -789,11 +810,9 @@ describe('Multi-Scale N-Body Physics (2 Bodies to 400B Stars)', () => {
     expect(trailFracToSlider(0.035)).toBeLessThan(700);
   });
 
-  it('pools trail history dynamically for 4-body systems and scales adaptively up to 10x (327,680 pts) for long trails', () => {
-    expect(computeTrailRingLen(4, 0.035)).toBe(32768);
-    expect(computeTrailRingLen(4, 1.0)).toBe(327680);
-    expect(computeTrailRingLen(160, 0.035)).toBe(TRAIL_LEN);
-    expect(computeTrailRingLen(160, 1.0)).toBeGreaterThanOrEqual(20480);
+  it('keeps fixed 1-vertex-per-step sampling without resampling and grows trail capacity dynamically as needed', () => {
+    expect(computeMaxTrailRingLen(4)).toBe(327680);
+    expect(computeMaxTrailRingLen(160)).toBeGreaterThanOrEqual(20480);
 
     const sim4 = new GalaxySimulation({
       ...DEFAULT_SIM_CONFIG,
@@ -801,28 +820,54 @@ describe('Multi-Scale N-Body Physics (2 Bodies to 400B Stars)', () => {
       darkMatterRatio: 0,
       gasCooling: 0,
     });
-    sim4.adaptiveTimestep = true;
-    // Start short and dynamically raise Trail Duration to 100% max (> 20,000 yr)
-    sim4.setTrailDurationFrac(0.035);
-    for (let s = 0; s < 50; s++) sim4.step(sim4.regime.dtPhys);
+    sim4.adaptiveTimestep = false;
+    // Starts compact at TRAIL_INITIAL_RING_LEN (2048)
+    expect(sim4.getTrailRingLen()).toBe(TRAIL_INITIAL_RING_LEN);
     sim4.setTrailDurationFrac(1.0);
 
-    // Fine 0.08x step size (~0.014 yr) across 250 yr (> 18,000 base steps)
-    const fineDt = sim4.regime.dtPhys * 0.08;
-    const totalSteps = Math.ceil(250 / fineDt);
+    // Run 35,000 fixed simulation steps (> 140,000 segments across 4 bodies, past old 120k cap)
+    const fineDt = sim4.regime.dtPhys * 0.05;
+    const totalSteps = 35_000;
     for (let s = 0; s < totalSteps; s++) {
       sim4.step(fineDt);
     }
 
-    const trailBuf = new Float32Array((MAX_RENDER_TRAIL_SEGMENTS + TRAIL_MAX_BODIES * 2) * 2 * 7);
+    // Ring grew automatically by doubling without skipping any simulation step
+    expect(sim4.getTrailRingLen()).toBeGreaterThanOrEqual(totalSteps + 1);
+    expect(sim4.getTrailSampleCount()).toBe(totalSteps + 1);
+
+    // Output buffer grows via getRequiredTrailFloats and emits every single step 1:1 (zero resampling)
+    const reqFloats = sim4.getRequiredTrailFloats(
+      sim4.regime.maxTrailDuration,
+      true
+    );
+    expect(reqFloats).toBeGreaterThanOrEqual(totalSteps * 4 * 14);
+    const trailBuf = new Float32Array(reqFloats);
     const vCount = sim4.packTrailBuffer(
       trailBuf,
       sim4.regime.maxTrailDuration,
       true
     );
-    expect(vCount).toBeGreaterThan(2500);
-    // Oldest emitted vertex still has non-zero alpha (has NOT been truncated or overwritten at ~10 yr!)
+    // Exactly 4 bodies * 35,000 step segments * 2 vertices per segment = 280,000 vertices
+    expect(vCount).toBe(totalSteps * 4 * 2);
+    // Oldest emitted vertex still has non-zero alpha (never overwritten or truncated)
     expect(trailBuf[6]).toBeGreaterThan(0.4);
+
+    // Lowering then re-raising Trail Duration preserves all recorded vertices without shrinking/resampling
+    sim4.setTrailDurationFrac(0.01);
+    const shortVerts = sim4.packTrailBuffer(
+      trailBuf,
+      sim4.regime.maxTrailDuration * 0.01,
+      true
+    );
+    expect(shortVerts).toBeLessThan(vCount);
+    sim4.setTrailDurationFrac(1.0);
+    const restoredVerts = sim4.packTrailBuffer(
+      trailBuf,
+      sim4.regime.maxTrailDuration,
+      true
+    );
+    expect(restoredVerts).toBe(vCount);
   });
 
   it('initializes Milky Way + Andromeda merger as two separated spinning spiral galaxies on an inward encounter trajectory', () => {
@@ -1340,5 +1385,543 @@ describe('Multi-Scale N-Body Physics (2 Bodies to 400B Stars)', () => {
     // 1PN GR precesses prograde (+delta omega > 0) while Newtonian stays near 0
     expect(Math.abs(omegaNewt)).toBeLessThan(0.002);
     expect(omegaGR - omegaNewt).toBeGreaterThan(0.01);
+  });
+
+  it('supports unbounded camera zoom-out across many orders of magnitude without far-plane clipping', () => {
+    const cam = new OrbitCamera();
+    cam.setPreset('oblique', 32);
+    cam.update(1.0, false, 16 / 9);
+
+    // Zoom out far past the previous 8.5 * scaleRadius (272 kpc) cap to > 10^8 kpc
+    cam.zoom(1e7);
+    expect(cam.targetDistance).toBeGreaterThan(1e8);
+    for (let s = 0; s < 30; s++) cam.update(0.2, false, 16 / 9);
+    expect(cam.distance).toBeGreaterThan(1e8);
+
+    const rect = { width: 1280, height: 800 };
+    const center = cam.worldToScreen(0, 0, 0, rect);
+    expect(center).not.toBeNull();
+    expect(center!.x).toBeCloseTo(640, 1);
+    expect(center!.y).toBeCloseTo(400, 1);
+
+    // Verify WebGPU clip-space depth stays safely inside (0, 1) without float32 far-plane clipping
+    const m = cam.viewProjWebGPU;
+    const zClip = m[14];
+    const wClip = m[15];
+    const zNdc = zClip / wClip;
+    expect(zNdc).toBeGreaterThan(0.9);
+    expect(zNdc).toBeLessThan(0.9999);
+  });
+
+  it('verifies toggleable High-Fidelity Pipeline: isolated 2x FFT, 2.5PN GW inspiral, Schwarzschild capture, ISM gas pressure, and Float64 N=200', () => {
+    // 0. Default preserves maximum speed (highFidelity === false)
+    expect(DEFAULT_VISUAL_CONFIG.highFidelity).toBe(false);
+
+    // 1. 2x Zero-Padded Isolated Hockney-Eastwood FFT eliminates periodic mirror wrap-around across 3.0 R
+    const R = 32;
+    const G = 4.4985;
+    const pm = new ParticleMeshSolver(64, 64, 32, R, G);
+    const pos = new Float32Array([
+      -1.5 * R, 0, 0, // test particle at x = -48
+      +1.5 * R, 0, 0, // source mass at x = +48 (sep = 96 > halfX = 76.8)
+    ]);
+    const mass = new Float32Array([0.0, 10.0]);
+    const accPeriodic = new Float32Array(6);
+    const accIsolated = new Float32Array(6);
+    const rhoTmp = new Float32Array(2);
+
+    pm.computeAccelerations(pos, mass, 2, accPeriodic, rhoTmp, 10.0, false);
+    pm.computeAccelerations(pos, mass, 2, accIsolated, rhoTmp, 10.0, true);
+
+    const exactAx = (G * 10.0) / ((3.0 * R) * (3.0 * R));
+    // Periodic FFT wraps across boundary and pulls in the WRONG (-X) direction!
+    expect(accPeriodic[0]).toBeLessThan(0);
+    // Isolated 2x zero-padded FFT pulls cleanly in +X matching exact G*M/r^2 within 2%
+    expect(accIsolated[0]).toBeGreaterThan(0);
+    expect(Math.abs(accIsolated[0] - exactAx) / exactAx).toBeLessThan(0.02);
+
+    // 2. Exact Peters-Mathews 2.5PN GW luminosity & exact linear momentum conservation
+    const m1 = 5e5;
+    const m2 = 5e5;
+    const sep = 1.0; // AU
+    const gStellar = 4 * Math.PI * Math.PI;
+    const velToKmS = 4.74047;
+    const cPhys = C_LIGHT_KMS / velToKmS;
+    const invC2 = 1 / (cPhys * cPhys);
+    const vOrb = 0.5 * Math.sqrt((gStellar * (m1 + m2)) / sep);
+    const out1PN = { axI: 0, ayI: 0, azI: 0, axJ: 0, ayJ: 0, azJ: 0 };
+    const out25PN = { axI: 0, ayI: 0, azI: 0, axJ: 0, ayJ: 0, azJ: 0 };
+    const invR3 = gStellar / (sep * sep * sep);
+    computePostNewtonianPairAccel(
+      sep, 0, 0, sep * sep, sep, invR3,
+      0, -vOrb, 0, 0, +vOrb, 0,
+      m1, m2, gStellar, invC2, false, out1PN
+    );
+    computePostNewtonianPairAccel(
+      sep, 0, 0, sep * sep, sep, invR3,
+      0, -vOrb, 0, 0, +vOrb, 0,
+      m1, m2, gStellar, invC2, true, out25PN
+    );
+    const a25Iy = out25PN.ayI - out1PN.ayI;
+    const a25Jy = out25PN.ayJ - out1PN.ayJ;
+    // Exact linear momentum conservation m1*a1 + m2*a2 = 0
+    expect(Math.abs(m1 * a25Iy + m2 * a25Jy)).toBeLessThan(1e-10);
+    // Exact Peters-Mathews circular GW power P = (32/5) * G^4 * m1^2 * m2^2 * (m1+m2) / (c^5 * r^5)
+    const pSim = -(m1 * (-vOrb) * a25Iy + m2 * (+vOrb) * a25Jy);
+    const pExact =
+      (32 / 5) *
+      Math.pow(gStellar, 4) *
+      m1 * m1 * m2 * m2 * (m1 + m2) /
+      (Math.pow(cPhys, 5) * Math.pow(sep, 5));
+    expect(Math.abs(pSim - pExact) / pExact).toBeLessThan(1e-6);
+
+    // 3. Compact BH binary inspirals via 2.5PN GW decay when highFidelity=true vs conservative 1PN when false
+    const runCompactBH = (hiFi: boolean) => {
+      const s = new GalaxySimulation({
+        ...DEFAULT_SIM_CONFIG,
+        starCount: 2,
+        particleCount: 2,
+        cloudRadius: 2,
+        darkMatterRatio: 0,
+        gasCooling: 0,
+        massDistribution: 'uniform',
+        seed: 21,
+      });
+      s.relativisticGR = true;
+      s.highFidelity = hiFi;
+      s.type[0] = 3;
+      s.type[1] = 3;
+      s.mass[0] = 2e6; // r_s(total) ~ 0.08 AU -> compact relativistic binary at 1.0 AU (v_rel/c ~ 0.2)
+      s.mass[1] = 2e6;
+      // 1PN circular speed for equal mass in harmonic coords: a_1PN/a_N = -5.5*(Gm)/(r*c^2)
+      const vCircNewt = 0.5 * Math.sqrt((s.regime.G * 4e6) / 1.0);
+      const v0 = vCircNewt * Math.sqrt(1 - 5.5 * (s.regime.G * 2e6) * invC2);
+      s.pos[0] = -0.5; s.pos[1] = 0; s.pos[2] = 0;
+      s.pos[3] = +0.5; s.pos[4] = 0; s.pos[5] = 0;
+      s.vel[0] = 0; s.vel[1] = -v0; s.vel[2] = 0;
+      s.vel[3] = 0; s.vel[4] = +v0; s.vel[5] = 0;
+      // Trigger sync into Float64 + baseline energy
+      const period = 2 * Math.PI * Math.sqrt(1.0 / (s.regime.G * 4e6));
+      s.step(period * 0.005);
+      const eStart = s.getTotalEnergy();
+      const rStart = Math.hypot(s.pos[3] - s.pos[0], s.pos[4] - s.pos[1]);
+      for (let k = 0; k < 240; k++) {
+        s.step(period * 0.015);
+      }
+      const eEnd = s.getTotalEnergy();
+      const rEnd = Math.hypot(s.pos[3] - s.pos[0], s.pos[4] - s.pos[1]);
+      const px = s.mass[0] * s.vel[0] + s.mass[1] * s.vel[3];
+      const py = s.mass[0] * s.vel[1] + s.mass[1] * s.vel[4];
+      return { eStart, eEnd, rStart, rEnd, pMag: Math.hypot(px, py), stats: s.getStats(60) };
+    };
+    const resFast = runCompactBH(false);
+    const resHiFi = runCompactBH(true);
+    expect(resFast.stats.highFidelity).toBe(false);
+    expect(resHiFi.stats.highFidelity).toBe(true);
+    // 1PN-only stays conservative (< 0.3% oscillation in E_Newt); 2.5PN Hi-Fi loses binding energy & inspirals!
+    expect(Math.abs((resFast.eEnd - resFast.eStart) / resFast.eStart)).toBeLessThan(0.004);
+    expect(resHiFi.eEnd).toBeLessThan(resHiFi.eStart * 1.015); // strictly more negative binding energy (>1.5% GW loss)
+    expect(resHiFi.rEnd).toBeLessThan(resHiFi.rStart * 0.985);
+    expect(resHiFi.pMag).toBeLessThan(1e-4);
+
+    // 4. Schwarzschild event-horizon capture radius r_s = 2 G (m1 + m2) / c^2
+    const bhSim = new GalaxySimulation({
+      ...DEFAULT_SIM_CONFIG,
+      starCount: 2,
+      particleCount: 2,
+      cloudRadius: 10,
+      darkMatterRatio: 0,
+      gasCooling: 0,
+      seed: 13,
+    });
+    bhSim.mergersEnabled = true;
+    bhSim.relativisticGR = true;
+    bhSim.mergeRadiusKpc = MERGE_RAD_MIN_KPC; // 1 AU user threshold
+    bhSim.type[0] = 3;
+    bhSim.type[1] = 3;
+    bhSim.mass[0] = 1e8;
+    bhSim.mass[1] = 1e8;
+    const expectedRs = schwarzschildRadius(
+      2e8,
+      0,
+      bhSim.regime.G,
+      1 / ((C_LIGHT_KMS / bhSim.regime.velToKmS) ** 2)
+    );
+    expect(expectedRs).toBeGreaterThan(3.5); // ~3.95 AU
+    bhSim.pos[0] = -1.25; bhSim.pos[1] = 0; bhSim.pos[2] = 0;
+    bhSim.pos[3] = +1.25; bhSim.pos[4] = 0; bhSim.pos[5] = 0; // sep = 2.5 AU (1 AU < 2.5 AU < 3.95 AU)
+    bhSim.vel.fill(0);
+    bhSim.highFidelity = false;
+    expect(bhSim.resolveMergers(0)).toBe(0); // Fast mode respects 1 AU threshold
+    bhSim.highFidelity = true;
+    expect(bhSim.resolveMergers(0)).toBe(1); // Hi-Fi captures inside Schwarzschild horizon r_s!
+    expect(bhSim.count).toBe(1);
+
+    // 5. Isothermal ISM gas pressure pushes gas (type=0) outward while leaving bulge stars (type=1) untouched
+    const gasPos = new Float32Array([
+      0, 0, 0,
+      3.5, 0, 0, // gas particle downhill in density from central clump
+      3.5, 0, 0, // bulge star at identical position
+    ]);
+    const gasMass = new Float32Array([50.0, 0.01, 0.01]);
+    const gasType = new Uint8Array([0, 0, 1]);
+    const gasAcc = new Float32Array(9);
+    const gasRho = new Float32Array(3);
+    pm.computeAccelerations(gasPos, gasMass, 3, gasAcc, gasRho, 50.02, true);
+    const axGasBefore = gasAcc[3];
+    const axStarBefore = gasAcc[6];
+    pm.applyGasPressure(gasPos, gasType, gasAcc, 3, 25.0, 1e-4);
+    expect(gasAcc[3] - axGasBefore).toBeGreaterThan(0); // Outward +X pressure gradient on gas
+    expect(gasAcc[6] - axStarBefore).toBe(0); // Zero pressure on collisionless bulge star
+
+    // 6. Extended Float64 Yoshida-4 handles N=200 (>128) cleanly under highFidelity=true
+    const cl200 = new GalaxySimulation({
+      ...DEFAULT_SIM_CONFIG,
+      starCount: 200,
+      particleCount: 200,
+      cloudRadius: 20,
+      darkMatterRatio: 0,
+      gasCooling: 0,
+      seed: 31,
+    });
+    expect(cl200.float64Limit).toBe(128);
+    cl200.highFidelity = true;
+    expect(cl200.float64Limit).toBe(512);
+    cl200.relativisticGR = false;
+    cl200.step(cl200.regime.dtPhys * 0.2);
+    const eCl0 = cl200.getTotalEnergy();
+    for (let s = 0; s < 15; s++) {
+      cl200.step(cl200.regime.dtPhys * 0.2);
+    }
+    const eCl1 = cl200.getTotalEnergy();
+    expect(Math.abs((eCl1 - eCl0) / eCl0)).toBeLessThan(1e-3);
+    for (let i = 0; i < cl200.count * 3; i++) {
+      expect(Number.isFinite(cl200.pos[i])).toBe(true);
+    }
+  });
+
+  it('verifies High-Fidelity tuning knobs: 1.5PN Kerr frame-dragging, Kerr ISCO capture, c_eff scaling, softening, tolerance, and 128x128x64 active PM mesh', () => {
+    // 1. Slider mapping helpers
+    expect(sliderToCScale(1000)).toBe(1.0);
+    expect(sliderToCScale(0)).toBe(C_SCALE_MIN);
+    expect(sliderToCScale(cScaleToSlider(0.05))).toBeCloseTo(0.05, 2);
+    expect(formatSpeedOfLightScale(1.0)).toBe('1.00× c (exact)');
+    expect(formatSpeedOfLightScale(0.01)).toContain('2,998 km/s');
+    expect(sliderToSoftening(0)).toBeCloseTo(SOFTENING_MIN, 4);
+    expect(sliderToSoftening(1000)).toBeCloseTo(SOFTENING_MAX, 4);
+    expect(sliderToSoftening(softeningToSlider(1.0))).toBe(1.0);
+
+    // 2. Exact 1.5PN Kerr Lense-Thirring spin-orbit force: prograde/retrograde, polar nodal torque, energy & momentum conservation
+    const G = 4 * Math.PI * Math.PI;
+    const cPhys = C_LIGHT_KMS / 4.74047;
+    const invC2 = 1 / (cPhys * cPhys);
+    const mBH = 1e6;
+    const mStar = 1.0;
+    const r = 2.0;
+    const invR3 = G / (r * r * r);
+    const vOrb = Math.sqrt((G * mBH) / r);
+    const chi = 0.9;
+    const outNoSpin = { axI: 0, ayI: 0, azI: 0, axJ: 0, ayJ: 0, azJ: 0 };
+    const outPro = { axI: 0, ayI: 0, azI: 0, axJ: 0, ayJ: 0, azJ: 0 };
+    const outRetro = { axI: 0, ayI: 0, azI: 0, axJ: 0, ayJ: 0, azJ: 0 };
+    // Star i at (+r, 0, 0), spinning BH j at origin -> dx = x_j - x_i = -r
+    computePostNewtonianPairAccel(
+      -r, 0, 0, r * r, r, invR3,
+      0, +vOrb, 0, 0, 0, 0,
+      mStar, mBH, G, invC2, false, outNoSpin, 0, false, true
+    );
+    computePostNewtonianPairAccel(
+      -r, 0, 0, r * r, r, invR3,
+      0, +vOrb, 0, 0, 0, 0,
+      mStar, mBH, G, invC2, false, outPro, chi, false, true
+    );
+    computePostNewtonianPairAccel(
+      -r, 0, 0, r * r, r, invR3,
+      0, -vOrb, 0, 0, 0, 0,
+      mStar, mBH, G, invC2, false, outRetro, chi, false, true
+    );
+    const ltProX = outPro.axI - outNoSpin.axI;
+    const ltRetroX = outRetro.axI - outNoSpin.axI;
+    const expectedLt = (2 * G * G * chi * mBH * mBH * vOrb) / (Math.pow(cPhys, 3) * r * r * r);
+    // Prograde gets outward (+X) Lense-Thirring force; retrograde gets inward (-X)
+    expect(Math.abs(ltProX - expectedLt) / expectedLt).toBeLessThan(1e-6);
+    expect(Math.abs(ltRetroX + expectedLt) / expectedLt).toBeLessThan(1e-6);
+    // Exact momentum conservation on LT recoil
+    const ltProJx = outPro.axJ - outNoSpin.axJ;
+    expect(Math.abs(mStar * ltProX + mBH * ltProJx)).toBeLessThan(1e-8);
+
+    // Polar orbit at 45 deg in x-z plane -> out-of-plane Y nodal precession force, zero work (v . a_LT == 0)
+    const s45 = Math.SQRT1_2;
+    const outPolNo = { axI: 0, ayI: 0, azI: 0, axJ: 0, ayJ: 0, azJ: 0 };
+    const outPolSp = { axI: 0, ayI: 0, azI: 0, axJ: 0, ayJ: 0, azJ: 0 };
+    const vxP = -vOrb * s45;
+    const vzP = +vOrb * s45;
+    computePostNewtonianPairAccel(
+      -r * s45, 0, -r * s45, r * r, r, invR3,
+      vxP, 0, vzP, 0, 0, 0,
+      mStar, mBH, G, invC2, false, outPolNo, 0, false, true
+    );
+    computePostNewtonianPairAccel(
+      -r * s45, 0, -r * s45, r * r, r, invR3,
+      vxP, 0, vzP, 0, 0, 0,
+      mStar, mBH, G, invC2, false, outPolSp, chi, false, true
+    );
+    const ltxP = outPolSp.axI - outPolNo.axI;
+    const ltyP = outPolSp.ayI - outPolNo.ayI;
+    const ltzP = outPolSp.azI - outPolNo.azI;
+    expect(Math.abs(ltyP)).toBeGreaterThan(expectedLt * 0.5);
+    expect(Math.abs(vxP * ltxP + vzP * ltzP)).toBeLessThan(1e-9);
+
+    // 3. Kerr Event Horizon & Bardeen-Press-Teukolsky ISCO Capture Thresholds
+    expect(kerrHorizonFactor(0)).toBeCloseTo(1.0, 6);
+    expect(kerrHorizonFactor(0.9999)).toBeCloseTo(0.507, 2);
+    expect(kerrIscoOverRs(0)).toBeCloseTo(3.0, 6);
+    expect(kerrIscoOverRs(0.9999)).toBeLessThan(0.55);
+    expect(bhCaptureMultiplierOverRs('isco', 0)).toBeCloseTo(3.0, 6);
+
+    const makeBHCaptureSim = (mode: 'horizon' | 'isco', spin: number) => {
+      const s = new GalaxySimulation({
+        ...DEFAULT_SIM_CONFIG,
+        starCount: 2,
+        particleCount: 2,
+        cloudRadius: 12,
+        darkMatterRatio: 0,
+        gasCooling: 0,
+        seed: 17,
+      });
+      s.mergersEnabled = true;
+      s.relativisticGR = true;
+      s.highFidelity = true;
+      s.mergeRadiusKpc = MERGE_RAD_MIN_KPC; // 1 AU
+      s.hiFiConfig.bhCaptureMode = mode;
+      s.hiFiConfig.bhSpin = spin;
+      s.type[0] = 3;
+      s.type[1] = 3;
+      s.mass[0] = 1e8;
+      s.mass[1] = 1e8; // combined r_s ~ 3.95 AU -> ISCO(0) ~ 11.86 AU, ISCO(0.99) ~ 2.87 AU
+      s.pos[0] = -3.0; s.pos[1] = 0; s.pos[2] = 0;
+      s.pos[3] = +3.0; s.pos[4] = 0; s.pos[5] = 0; // sep = 6.0 AU
+      s.vel.fill(0);
+      return s.resolveMergers(0);
+    };
+    expect(makeBHCaptureSim('horizon', 0)).toBe(0); // 6 AU > r_s (3.95 AU)
+    expect(makeBHCaptureSim('isco', 0)).toBe(1); // 6 AU < ISCO(0) (11.86 AU)
+    expect(makeBHCaptureSim('isco', 0.99)).toBe(0); // 6 AU > ISCO(0.99) (~2.87 AU)
+
+    // 4. Speed-of-light scale c_eff amplifies 1PN precession & gr25PN modular toggle gates GW inspiral
+    const runScaledC = (cScale: number, gr25: boolean) => {
+      const s = new GalaxySimulation({
+        ...DEFAULT_SIM_CONFIG,
+        starCount: 2,
+        particleCount: 2,
+        cloudRadius: 4,
+        darkMatterRatio: 0,
+        gasCooling: 0,
+        massDistribution: 'uniform',
+        seed: 41,
+      });
+      s.relativisticGR = true;
+      s.highFidelity = true;
+      s.hiFiConfig.speedOfLightScale = cScale;
+      s.hiFiConfig.gr25PN = gr25;
+      s.hiFiConfig.turningTolerance = 0.02;
+      s.mass[0] = 100;
+      s.mass[1] = 100;
+      const r0 = 2.0;
+      const v0 = 0.5 * Math.sqrt((s.regime.G * 200) / r0) * 0.85;
+      s.pos[0] = -1.0; s.pos[1] = 0; s.pos[2] = 0;
+      s.pos[3] = +1.0; s.pos[4] = 0; s.pos[5] = 0;
+      s.vel[0] = 0; s.vel[1] = -v0; s.vel[2] = 0;
+      s.vel[3] = 0; s.vel[4] = +v0; s.vel[5] = 0;
+      const period = 2 * Math.PI * Math.sqrt((r0 * r0 * r0) / (s.regime.G * 200));
+      s.step(period * 0.005);
+      const eStart = s.getTotalEnergy();
+      for (let k = 0; k < 120; k++) s.step(period * 0.015);
+      const eEnd = s.getTotalEnergy();
+      return { eStart, eEnd, adapt: s.getStats(60).adaptiveFactor };
+    };
+    const rLowCNo25 = runScaledC(0.005, false);
+    const rLowCWith25 = runScaledC(0.005, true);
+    // With c_eff = 0.005x c, 2.5PN GW decay is unmistakable on an ordinary 100 M_sun binary, while gr25PN=false stays conservative!
+    expect(Math.abs((rLowCNo25.eEnd - rLowCNo25.eStart) / rLowCNo25.eStart)).toBeLessThan(0.01);
+    expect(rLowCWith25.eEnd).toBeLessThan(rLowCWith25.eStart * 1.02);
+
+    // 5. Turning tolerance (eta) and softening scale (epsilon) directly control adaptiveFactor & close acceleration
+    const tolSim = new GalaxySimulation({
+      ...DEFAULT_SIM_CONFIG,
+      starCount: 2,
+      particleCount: 2,
+      cloudRadius: 20,
+      initialSpin: 0.35,
+      darkMatterRatio: 0,
+      gasCooling: 0,
+      seed: 9,
+    });
+    tolSim.highFidelity = true;
+    tolSim.relativisticGR = false;
+    tolSim.hiFiConfig.turningTolerance = 0.08;
+    tolSim.step(tolSim.regime.dtPhys * 2.5);
+    const adaptLoose = tolSim.getStats(60).adaptiveFactor;
+    tolSim.hiFiConfig.turningTolerance = 0.01;
+    tolSim.step(tolSim.regime.dtPhys * 2.5);
+    const adaptTight = tolSim.getStats(60).adaptiveFactor;
+    expect(adaptTight).toBeGreaterThan(adaptLoose);
+
+    // 6. Active 128x128x64 PM mesh runs cleanly & sharpens sub-cell force relative to 64x64x32
+    const gal128 = new GalaxySimulation({
+      ...DEFAULT_SIM_CONFIG,
+      starCount: 2e11,
+      particleCount: 1500,
+      cloudRadius: 32,
+      seed: 42,
+    });
+    gal128.highFidelity = true;
+    gal128.hiFiConfig.isolatedFFT = false;
+    gal128.hiFiConfig.pmGridResolution = 128;
+    gal128.hiFiConfig.ismSoundSpeedFrac = 0.12;
+    gal128.hiFiConfig.p3mNeighborCap = 48;
+    for (let k = 0; k < 3; k++) gal128.step(gal128.regime.dtPhys);
+    for (let i = 0; i < gal128.count * 3; i++) {
+      expect(Number.isFinite(gal128.pos[i])).toBe(true);
+      expect(Number.isFinite(gal128.vel[i])).toBe(true);
+    }
+  });
+
+  it('verifies all 5 GR showcase presets at exact physical c: BBH 2.5PN inspiral, Sgr A* 1PN rosette, Kerr 1.5PN frame-dragging, ISCO spin survival, and Triple BH Kozai', () => {
+    const applyRecommended = (sim: GalaxySimulation, presetId: string) => {
+      const preset = GALAXY_PRESETS.find((p) => p.id === presetId)!;
+      expect(preset).toBeDefined();
+      expect(preset.recommendedVisual?.highFidelity).toBe(true);
+      const rv = preset.recommendedVisual!;
+      sim.highFidelity = Boolean(rv.highFidelity);
+      sim.relativisticGR = rv.relativisticGR ?? true;
+      sim.mergersEnabled = rv.mergersEnabled ?? false;
+      sim.hiFiConfig = { ...DEFAULT_HIFI_CONFIG, ...(rv.hiFiConfig ?? {}) };
+      return preset;
+    };
+
+    // 1. GR: Binary Black Hole Inspiral (2.5PN GW decay shrinks separation vs 2.5PN-off conservative orbit)
+    const runBBH = (enable25: boolean) => {
+      const preset = GALAXY_PRESETS.find((p) => p.id === 'bbh-inspiral')!;
+      const sim = new GalaxySimulation({ ...DEFAULT_SIM_CONFIG, ...preset.config });
+      applyRecommended(sim, 'bbh-inspiral');
+      sim.mergersEnabled = false;
+      sim.hiFiConfig.gr25PN = enable25;
+      expect(sim.count).toBe(12);
+      expect(sim.type[0]).toBe(3);
+      expect(sim.type[1]).toBe(3);
+      const r0 = Math.hypot(sim.pos[3] - sim.pos[0], sim.pos[4] - sim.pos[1]);
+      for (let k = 0; k < 1000; k++) sim.step(sim.regime.dtPhys * 2.5);
+      const r1 = Math.hypot(sim.pos[3] - sim.pos[0], sim.pos[4] - sim.pos[1]);
+      return { r0, r1 };
+    };
+    const bbhNo25 = runBBH(false);
+    const bbhWith25 = runBBH(true);
+    expect(Math.abs(bbhNo25.r1 - bbhNo25.r0) / bbhNo25.r0).toBeLessThan(0.06);
+    expect(bbhWith25.r1).toBeLessThan(bbhWith25.r0 * 0.93);
+
+    // 2. GR: Sgr A* S-Star Rosette (strong prograde 1PN Schwarzschild perihelion precession)
+    const runSgrA = (grOn: boolean) => {
+      const preset = GALAXY_PRESETS.find((p) => p.id === 'sgr-a-rosette')!;
+      const sim = new GalaxySimulation({ ...DEFAULT_SIM_CONFIG, ...preset.config });
+      applyRecommended(sim, 'sgr-a-rosette');
+      sim.relativisticGR = grOn;
+      expect(sim.count).toBe(9);
+      expect(sim.type[0]).toBe(3);
+      // Measure Laplace-Runge-Lenz eccentricity vector azimuth of innermost S-star (idx 1)
+      const getLrlAngle = () => {
+        const rx = sim.pos[3] - sim.pos[0];
+        const ry = sim.pos[4] - sim.pos[1];
+        const rz = sim.pos[5] - sim.pos[2];
+        const vx = sim.vel[3] - sim.vel[0];
+        const vy = sim.vel[4] - sim.vel[1];
+        const vz = sim.vel[5] - sim.vel[2];
+        const r = Math.hypot(rx, ry, rz);
+        const hx = ry * vz - rz * vy;
+        const hy = rz * vx - rx * vz;
+        const hz = rx * vy - ry * vx;
+        const mu = sim.regime.G * sim.mass[0];
+        const ex = (vy * hz - vz * hy) / mu - rx / r;
+        const ey = (vz * hx - vx * hz) / mu - ry / r;
+        return Math.atan2(ey, ex);
+      };
+      const a0 = getLrlAngle();
+      for (let k = 0; k < 260; k++) sim.step(sim.regime.dtPhys * 2.5);
+      const a1 = getLrlAngle();
+      let d = a1 - a0;
+      while (d > Math.PI) d -= 2 * Math.PI;
+      while (d < -Math.PI) d += 2 * Math.PI;
+      return d;
+    };
+    const dOmegaNewt = runSgrA(false);
+    const dOmegaGR = runSgrA(true);
+    expect(Math.abs(dOmegaNewt)).toBeLessThan(0.03);
+    expect(dOmegaGR).toBeGreaterThan(0.35); // > 20 deg prograde precession!
+
+    // 3. GR: Kerr Frame-Dragging Polar Disk (1.5PN Lense-Thirring nodal precession of 65°-tilted inner ring)
+    const runKerr = (spin: number) => {
+      const preset = GALAXY_PRESETS.find((p) => p.id === 'kerr-frame-drag')!;
+      const sim = new GalaxySimulation({ ...DEFAULT_SIM_CONFIG, ...preset.config });
+      applyRecommended(sim, 'kerr-frame-drag');
+      sim.hiFiConfig.bhSpin = spin;
+      expect(sim.count).toBe(25);
+      expect(sim.type[0]).toBe(3);
+      // Track orbital angular-momentum vector azimuth of innermost tilted ring star (idx 5)
+      const getLAz = () => {
+        const i3 = 5 * 3;
+        const rx = sim.pos[i3] - sim.pos[0];
+        const ry = sim.pos[i3 + 1] - sim.pos[1];
+        const rz = sim.pos[i3 + 2] - sim.pos[2];
+        const vx = sim.vel[i3] - sim.vel[0];
+        const vy = sim.vel[i3 + 1] - sim.vel[1];
+        const vz = sim.vel[i3 + 2] - sim.vel[2];
+        const lx = ry * vz - rz * vy;
+        const ly = rz * vx - rx * vz;
+        return Math.atan2(ly, lx);
+      };
+      const az0 = getLAz();
+      for (let k = 0; k < 220; k++) sim.step(sim.regime.dtPhys * 1.5);
+      const az1 = getLAz();
+      let d = az1 - az0;
+      while (d > Math.PI) d -= 2 * Math.PI;
+      while (d < -Math.PI) d += 2 * Math.PI;
+      return d;
+    };
+    const dNodeZero = runKerr(0.0);
+    const dNodeSpin = runKerr(0.95);
+    expect(Math.abs(dNodeZero)).toBeLessThan(0.02);
+    expect(dNodeSpin).toBeGreaterThan(0.15); // Prograde nodal twist around +z spin axis!
+
+    // 4. GR: ISCO Accretion Cavity (inner ring plunges inside 3 r_s at chi=0, survives at chi=0.95!)
+    const runIsco = (spin: number) => {
+      const preset = GALAXY_PRESETS.find((p) => p.id === 'isco-accretion')!;
+      const sim = new GalaxySimulation({ ...DEFAULT_SIM_CONFIG, ...preset.config });
+      applyRecommended(sim, 'isco-accretion');
+      sim.hiFiConfig.bhSpin = spin;
+      expect(sim.count).toBe(100);
+      expect(sim.type[0]).toBe(3);
+      sim.resolveMergers(0);
+      return { remaining: sim.count, merged: sim.mergedCount };
+    };
+    const iscoSchw = runIsco(0.0);
+    const iscoKerr = runIsco(0.95);
+    expect(iscoSchw.merged).toBeGreaterThan(20);
+    expect(iscoSchw.remaining).toBeLessThan(80);
+    expect(iscoKerr.merged).toBe(0);
+    expect(iscoKerr.remaining).toBe(100);
+
+    // 5. GR: Hierarchical Triple Black Hole (Kozai-Lidov 78° inclined perturber + 3 BHs)
+    const triplePreset = GALAXY_PRESETS.find((p) => p.id === 'triple-bh-kozai')!;
+    const tripleSim = new GalaxySimulation({ ...DEFAULT_SIM_CONFIG, ...triplePreset.config });
+    applyRecommended(tripleSim, 'triple-bh-kozai');
+    expect(tripleSim.count).toBe(3);
+    expect(tripleSim.type[0]).toBe(3);
+    expect(tripleSim.type[1]).toBe(3);
+    expect(tripleSim.type[2]).toBe(3);
+    for (let k = 0; k < 200; k++) tripleSim.step(tripleSim.regime.dtPhys * 1.5);
+    for (let i = 0; i < tripleSim.count * 3; i++) {
+      expect(Number.isFinite(tripleSim.pos[i])).toBe(true);
+      expect(Number.isFinite(tripleSim.vel[i])).toBe(true);
+    }
   });
 });

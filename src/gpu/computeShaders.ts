@@ -56,6 +56,9 @@ struct SimUniforms {
   halo0Params: vec4<f32>,
   halo1PosMass: vec4<f32>,
   halo1Params: vec4<f32>,
+
+  hiFiParams0: vec4<f32>,
+  hiFiParams1: vec4<f32>,
 };
 
 fn evalHalosForce(u: SimUniforms, p: vec3<f32>) -> vec3<f32> {
@@ -598,7 +601,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (u.isCentralDominant != 0u) {
     let c0 = posMass[0];
     let d = c0.xyz - p;
-    let epsC = 0.03 * u.radiusPhys;
+    let epsC = 0.03 * u.radiusPhys * max(0.1, u.hiFiParams0.x);
     let r2 = dot(d, d) + epsC * epsC;
     let invR3 = u.gConst * c0.w / (r2 * sqrt(r2));
     aOut += d * invR3;
@@ -676,7 +679,7 @@ fn evalLocalPM(p: vec3<f32>, c0PosMass: vec4<f32>) -> vec4<f32> {
 
   if (u.isCentralDominant != 0u) {
     let d = c0PosMass.xyz - p;
-    let epsC = 0.03 * u.radiusPhys;
+    let epsC = 0.03 * u.radiusPhys * max(0.1, u.hiFiParams0.x);
     let r2 = dot(d, d) + epsC * epsC;
     let invR3 = u.gConst * c0PosMass.w / (r2 * sqrt(r2));
     aOut += d * invR3;
@@ -707,10 +710,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  let hiFi = (u.relativisticGR & 2u) != 0u;
+  let grOn = (u.relativisticGR & 1u) != 0u;
+  let ismPressOn = (u.relativisticGR & 8u) != 0u;
+
   if (u.adaptiveEnabled != 0u && u.solverIsPM != 0u) {
     let kappa = computeTurningKappa(v, a, u.dt, u.vFloorSq);
-    if (kappa > 0.12) {
-      let k = clamp(u32(ceil(kappa / 0.12)), 2u, 8u);
+    let pmThresh = select(0.12, clamp(u.hiFiParams0.y * 3.2, 0.02, 0.24), hiFi);
+    let pmMaxSub = select(8u, 12u, hiFi);
+    if (kappa > pmThresh) {
+      let k = clamp(u32(ceil(kappa / pmThresh)), 2u, pmMaxSub);
       let c0PosMass = posMass[0];
       let vHalf = v - 0.5 * u.dt * a;
       var pSub = pm.xyz - u.dt * vHalf;
@@ -765,6 +774,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dampCore = exp(-0.015 * u.timescaleRatio * u.dt);
         v *= dampCore;
       }
+
+      // High-Fidelity isothermal ISM hydrodynamic gas pressure (-c_s^2 * grad ln(rho))
+      if (ismPressOn && u.solverIsPM != 0u && pType == 0u && u.hiFiParams1.y > 0.0) {
+        let gx = (p.x + u.halfX) * u.invDx;
+        let gy = (p.y + u.halfY) * u.invDy;
+        let gz = (p.z + u.halfZ) * u.invDz;
+        if (gx >= 1.0 && gx < 62.0 && gy >= 1.0 && gy < 62.0 && gz >= 1.0 && gz < 30.0) {
+          let ix = u32(gx);
+          let iy = u32(gy);
+          let iz = u32(gz);
+          let b = (ix * 64u + iy) * 32u + iz;
+          let rFloor = max(1e-12, 0.08 * u.hiFiParams1.z);
+          let dLogX = log(forceGrid[b + 2048u].w + rFloor) - log(forceGrid[b - 2048u].w + rFloor);
+          let dLogY = log(forceGrid[b + 32u].w + rFloor) - log(forceGrid[b - 32u].w + rFloor);
+          let dLogZ = log(forceGrid[b + 1u].w + rFloor) - log(forceGrid[b - 1u].w + rFloor);
+          let aPress = vec3<f32>(
+            -0.5 * u.hiFiParams1.y * u.invDx * dLogX,
+            -0.5 * u.hiFiParams1.y * u.invDy * dLogY,
+            -0.5 * u.hiFiParams1.y * u.invDz * dLogZ
+          );
+          v += u.dt * aPress;
+        }
+      }
     }
 
     if (u.regimeKind >= 2u) {
@@ -781,6 +813,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
+  if (hiFi && grOn && u.invC2 > 0.0) {
+    let cMax = 0.995 * inverseSqrt(u.invC2);
+    let vMag2 = dot(v, v);
+    if (vMag2 > cMax * cMax) {
+      v *= cMax * inverseSqrt(vMag2);
+    }
+  }
+
   velRho[i] = vec4<f32>(v, rho);
   meta[i] = m;
 }
@@ -793,11 +833,13 @@ ${SIM_UNIFORMS_WGSL}
 @group(0) @binding(1) var<storage, read_write> posMass: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> velRho: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> acc: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> meta: array<vec4<f32>>;
 
 var<workgroup> sPosMass: array<vec4<f32>, 64>;
 var<workgroup> sVel: array<vec3<f32>, 64>;
 var<workgroup> sAcc: array<vec3<f32>, 64>;
 var<workgroup> sMaxK: array<f32, 64>;
+var<workgroup> sIsBH: array<u32, 64>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
@@ -808,10 +850,12 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
     sPosMass[lid] = posMass[lid];
     sVel[lid] = velRho[lid].xyz;
     sAcc[lid] = acc[lid].xyz;
+    sIsBH[lid] = select(0u, 1u, u32(round(meta[lid].x)) == 3u);
   } else {
     sPosMass[lid] = vec4<f32>(0.0);
     sVel[lid] = vec3<f32>(0.0);
     sAcc[lid] = vec3<f32>(0.0);
+    sIsBH[lid] = 0u;
   }
   workgroupBarrier();
 
@@ -833,9 +877,18 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
     workgroupBarrier();
   }
 
-  let subDiv = select(1u, clamp(u32(ceil(sMaxK[0] / 0.08)), 1u, 64u), u.adaptiveEnabled != 0u);
+  let hiFi = (u.relativisticGR & 2u) != 0u;
+  let grOn = (u.relativisticGR & 1u) != 0u;
+  let use25PN = (u.relativisticGR & 4u) != 0u;
+  let bhSpin = select(0.0, clamp(u.hiFiParams0.z, 0.0, 0.998), hiFi);
+  let turnThresh = select(0.08, clamp(u.hiFiParams0.y, 0.005, 0.12), hiFi);
+  let maxSub = select(64u, 128u, hiFi);
+  let subDiv = select(1u, clamp(u32(ceil(sMaxK[0] / turnThresh)), 1u, maxSub), u.adaptiveEnabled != 0u);
   let subDt = u.dt / f32(subDiv);
   let halfSub = 0.5 * subDt;
+  let invC = select(0.0, sqrt(u.invC2), u.invC2 > 0.0);
+  let invC3 = u.invC2 * invC;
+  let invC5 = u.invC2 * u.invC2 * invC;
   var rhoOut = select(0.0, velRho[lid].w, active);
 
   for (var s = 0u; s < subDiv; s = s + 1u) {
@@ -853,6 +906,7 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
       let myPos = sPosMass[lid].xyz;
       let myMass = sPosMass[lid].w;
       let myVel = sVel[lid];
+      let myIsBH = sIsBH[lid] != 0u;
       let vi2 = dot(myVel, myVel);
       for (var j = 0u; j < u.count; j = j + 1u) {
         let other = sPosMass[j];
@@ -863,10 +917,11 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
         aSum += d * (other.w * invR3);
         if (j != lid) {
           rhoSum += other.w / r2;
-          if (u.relativisticGR != 0u && other.w > 0.0) {
+          if (grOn && other.w > 0.0) {
             let vj = sVel[j];
             let vj2 = dot(vj, vj);
             let vivj = dot(myVel, vj);
+            let dv = myVel - vj;
             let rx = -d;
             let rDotVj = dot(rx, vj) * invR;
             let radI =
@@ -877,9 +932,42 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
               1.5 * rDotVj * rDotVj;
             let velI = dot(rx, 4.0 * myVel - 3.0 * vj);
             let facI = other.w * invR3 * u.invC2;
-            var gr = facI * (radI * rx + velI * (myVel - vj));
+            var gr = facI * (radI * rx + velI * dv);
+
+            let otherIsBH = sIsBH[j] != 0u;
+            if (bhSpin > 1e-6 && (myIsBH || otherIsBH) && myMass > 0.0) {
+              let nVec = rx * invR;
+              let vxn = cross(dv, nVec);
+              let ltDir = vec3<f32>(dv.y, -dv.x, 0.0) - (3.0 * nVec.z) * vxn;
+              let baseSpin = 2.0 * u.gConst * u.gConst * bhSpin * invC3 * invR * invR * invR;
+              if (otherIsBH) {
+                gr += (baseSpin * other.w * other.w) * ltDir;
+              }
+              if (myIsBH) {
+                gr += (baseSpin * myMass * other.w) * ltDir;
+              }
+            }
+
+            if (use25PN && myMass > 0.0) {
+              let mTot = myMass + other.w;
+              let vRel2 = dot(dv, dv);
+              let nVec = rx * invR;
+              let rDot = dot(nVec, dv);
+              let gmOverR = u.gConst * mTot * invR;
+              let preRel = 1.6 * u.gConst * u.gConst * myMass * other.w * invC5 * invR * invR * invR;
+              let cRad = rDot * (3.0 * vRel2 + (17.0 / 3.0) * gmOverR);
+              let cVel = -(vRel2 + 3.0 * gmOverR);
+              var aRel = preRel * (cRad * nVec + cVel * dv);
+              let arMag = length(aRel);
+              let maxAr = 0.25 * ((u.gConst * mTot) / r2);
+              if (arMag > maxAr && arMag > 0.0) {
+                aRel *= maxAr / arMag;
+              }
+              gr += (other.w / mTot) * aRel;
+            }
+
             let grMag = length(gr);
-            let maxGr = 0.35 * ((u.gConst * other.w) / r2);
+            let maxGr = 0.40 * ((u.gConst * other.w) / r2);
             if (grMag > maxGr && grMag > 0.0) {
               gr *= maxGr / grMag;
             }
@@ -891,7 +979,15 @@ fn main(@builtin(local_invocation_id) lidVec: vec3<u32>) {
         aSum += evalHalosForce(u, myPos);
       }
       sAcc[lid] = aSum;
-      sVel[lid] = sVel[lid] + halfSub * aSum;
+      var vNext = sVel[lid] + halfSub * aSum;
+      if (hiFi && grOn && u.invC2 > 0.0) {
+        let cMax = 0.995 * inverseSqrt(u.invC2);
+        let vMag2 = dot(vNext, vNext);
+        if (vMag2 > cMax * cMax) {
+          vNext *= cMax * inverseSqrt(vMag2);
+        }
+      }
+      sVel[lid] = vNext;
       rhoOut = rhoSum;
     }
     workgroupBarrier();
@@ -961,6 +1057,8 @@ struct RepackUniforms {
 @group(0) @binding(0) var<uniform> ru: RepackUniforms;
 @group(0) @binding(1) var<storage, read> srcPos: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> dstPos: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> srcSel: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> dstSel: array<vec4<f32>>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -971,6 +1069,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let s = idx % ru.keepSamples;
   let oldSlot = (ru.oldestSlot + s) % ru.oldRingLen;
   dstPos[b * ru.newRingLen + s] = srcPos[b * ru.oldRingLen + oldSlot];
+  if (b == 0u) {
+    dstSel[s] = srcSel[oldSlot];
+  }
 }
 `;
 
@@ -1147,7 +1248,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sigmaSoft = 0.65 * pmDx;
   let rCut = 2.0 * pmDx;
   let rCutSq = rCut * rCut;
-  let epsSr = 0.08 * pmDx;
+  let epsSr = 0.08 * pmDx * max(0.1, u.hiFiParams0.x);
   let epsSrSq = epsSr * epsSr;
 
   let cx = i32(gx);
@@ -1161,6 +1262,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let zHi = min(15, cz + 1);
 
   var aSum = vec3<f32>(0.0);
+  let maxVisit = clamp(u32(round(u.hiFiParams1.x)), 16u, 256u);
 
   for (var nxCell = xLo; nxCell <= xHi; nxCell = nxCell + 1) {
     let xOff = u32(nxCell) * 512u;
@@ -1170,7 +1272,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var j = p3mHead[xyOff + u32(nzCell)];
         var visited = 0u;
         loop {
-          if (j == 0xffffffffu || visited >= 48u) { break; }
+          if (j == 0xffffffffu || visited >= maxVisit) { break; }
           if (j != i) {
             let other = posMass[j];
             let d = other.xyz - p;
@@ -1272,6 +1374,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let vI = velRho[i].xyz;
 
   let rMergeSq = u.mergeRadius * u.mergeRadius;
+  let bhHorizonFac = select(0.0, 2.0 * u.gConst * u.invC2 * max(0.5, u.hiFiParams0.w), (u.relativisticGR & 3u) == 3u);
   let bhI = u32(round(meta[i].x)) == 3u;
 
   var bestIdx = i;
@@ -1283,10 +1386,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (j == i) { continue; }
       let pmJ = posMass[j];
       if (pmJ.w <= 0.0) { continue; }
+      let bhJ = u32(round(meta[j].x)) == 3u;
+      var pairRSq = rMergeSq;
+      if (bhHorizonFac > 0.0 && (bhI || bhJ)) {
+        let rs = bhHorizonFac * (pmI.w + pmJ.w);
+        pairRSq = max(rMergeSq, rs * rs);
+      }
       let d = pmJ.xyz - pmI.xyz;
       let dv = velRho[j].xyz - vI;
-      if (sweptHit(d, dv, rMergeSq, u.dt)) {
-        let bhJ = u32(round(meta[j].x)) == 3u;
+      if (sweptHit(d, dv, pairRSq, u.dt)) {
         if (beatsPartner(j, pmJ.w, bhJ, bestIdx, bestMass, bestBH)) {
           bestIdx = j;
           bestMass = pmJ.w;
@@ -1330,10 +1438,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (j != i) {
             let pmJ = posMass[j];
             if (pmJ.w > 0.0) {
+              let bhJ = u32(round(meta[j].x)) == 3u;
+              var pairRSq = rMergeSq;
+              if (bhHorizonFac > 0.0 && (bhI || bhJ)) {
+                let rs = bhHorizonFac * (pmI.w + pmJ.w);
+                pairRSq = max(rMergeSq, rs * rs);
+              }
               let d = pmJ.xyz - pmI.xyz;
               let dv = velRho[j].xyz - vI;
-              if (sweptHit(d, dv, rMergeSq, u.dt)) {
-                let bhJ = u32(round(meta[j].x)) == 3u;
+              if (sweptHit(d, dv, pairRSq, u.dt)) {
                 if (beatsPartner(j, pmJ.w, bhJ, bestIdx, bestMass, bestBH)) {
                   bestIdx = j;
                   bestMass = pmJ.w;

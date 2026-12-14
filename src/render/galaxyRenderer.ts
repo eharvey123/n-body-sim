@@ -89,6 +89,9 @@ export class GalaxyRenderer {
   private readonly uBgWorldScale: WebGLUniformLocation | null;
   private readonly uGridViewProj: WebGLUniformLocation | null;
   private readonly uTrailViewProj: WebGLUniformLocation | null;
+  private readonly uTrailViewport: WebGLUniformLocation | null;
+  private readonly uTrailWidth: WebGLUniformLocation | null;
+  private readonly uTrailDpr: WebGLUniformLocation | null;
   private readonly uGalViewProj: WebGLUniformLocation | null;
   private readonly uGalViewportH: WebGLUniformLocation | null;
   private readonly uGalStarSize: WebGLUniformLocation | null;
@@ -185,6 +188,9 @@ export class GalaxyRenderer {
     this.uBgWorldScale = gl.getUniformLocation(this.bgProgram, 'uWorldScale');
     this.uGridViewProj = gl.getUniformLocation(this.gridProgram, 'uViewProj');
     this.uTrailViewProj = gl.getUniformLocation(this.trailProgram, 'uViewProj');
+    this.uTrailViewport = gl.getUniformLocation(this.trailProgram, 'uViewport');
+    this.uTrailWidth = gl.getUniformLocation(this.trailProgram, 'uTrailWidth');
+    this.uTrailDpr = gl.getUniformLocation(this.trailProgram, 'uDpr');
     this.uGalViewProj = gl.getUniformLocation(this.galaxyProgram, 'uViewProj');
     this.uGalViewportH = gl.getUniformLocation(this.galaxyProgram, 'uViewportHeight');
     this.uGalStarSize = gl.getUniformLocation(this.galaxyProgram, 'uStarSize');
@@ -245,15 +251,23 @@ export class GalaxyRenderer {
     this.gridVbo = gl.createBuffer()!;
     this.rebuildReferenceGrid(32);
 
-    // 3. Orbital Trail VAO (7 floats per vertex: x, y, z, r, g, b, alpha)
+    // 3. Instanced Screen-Space Orbital Trail Ribbon VAO (2 endpoints = 14 floats = 56 bytes per segment instance)
     this.trailVao = gl.createVertexArray()!;
     this.trailVbo = gl.createBuffer()!;
     gl.bindVertexArray(this.trailVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.trailVbo);
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 56, 0);
+    gl.vertexAttribDivisor(0, 1);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 56, 12);
+    gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 56, 28);
+    gl.vertexAttribDivisor(2, 1);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 56, 40);
+    gl.vertexAttribDivisor(3, 1);
 
     // 4. Dynamic Galaxy Particle VAO (7 floats per particle = 28 bytes)
     this.galaxyVao = gl.createVertexArray()!;
@@ -485,11 +499,18 @@ export class GalaxyRenderer {
       );
     }
 
-    // Upload trail vertex data if active and updated
+    // Upload trail vertex data if active and updated (geometric growth avoids per-frame VBO churn)
     if (uploadTrails && trailBuffer && trailVertexCount > 0) {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.trailVbo);
       if (trailVertexCount > this.allocatedTrailVerts) {
-        this.allocatedTrailVerts = Math.max(trailVertexCount, 4096);
+        let nextVerts = Math.max(4096, this.allocatedTrailVerts);
+        while (nextVerts < trailVertexCount) {
+          nextVerts =
+            nextVerts < 262_144
+              ? nextVerts * 2
+              : Math.ceil((nextVerts * 1.5) / 4096) * 4096;
+        }
+        this.allocatedTrailVerts = nextVerts;
         gl.bufferData(
           gl.ARRAY_BUFFER,
           this.allocatedTrailVerts * 7 * 4,
@@ -507,11 +528,11 @@ export class GalaxyRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.fbo);
     gl.viewport(0, 0, sceneTarget.width, sceneTarget.height);
     gl.disable(gl.DEPTH_TEST);
-    gl.clearColor(0, 0, 0, 1);
+    gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
 
     // Background stars
     gl.useProgram(this.bgProgram);
@@ -520,6 +541,9 @@ export class GalaxyRenderer {
     gl.uniform1f(this.uBgWorldScale, worldScale);
     gl.bindVertexArray(this.bgVao);
     gl.drawArrays(gl.POINTS, 0, this.bgCount);
+
+    // Keep reference grid & orbital trails out of the bloom alpha mask so wide ribbons stay crisp
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
 
     // Optional reference grid
     if (visual.showReferenceGrid) {
@@ -530,13 +554,20 @@ export class GalaxyRenderer {
       gl.drawArrays(gl.LINES, 0, this.gridVertexCount);
     }
 
-    // Orbital trails for 2-body / few-body systems
-    if (trailVertexCount > 0) {
+    // Anti-aliased screen-space variable-width orbital trail ribbons
+    const trailSegCount = trailVertexCount >> 1;
+    if (trailSegCount > 0) {
       gl.useProgram(this.trailProgram);
       gl.uniformMatrix4fv(this.uTrailViewProj, false, viewProj);
+      gl.uniform2f(this.uTrailViewport, sceneTarget.width, sceneTarget.height);
+      gl.uniform1f(this.uTrailWidth, visual.trailWidth);
+      gl.uniform1f(this.uTrailDpr, this.dpr);
       gl.bindVertexArray(this.trailVao);
-      gl.drawArrays(gl.LINES, 0, trailVertexCount);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, trailSegCount);
     }
+
+    // Restore bloom-mask alpha write for stars, black holes, and merger flashes
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
 
     // N-body stars / super-particles
     gl.useProgram(this.galaxyProgram);

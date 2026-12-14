@@ -1,5 +1,5 @@
-import { useMemo } from 'react';
-import { Sliders, Sparkles } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { ChevronDown, ChevronUp, RotateCcw, Sliders, Sparkles } from 'lucide-react';
 import { GALAXY_PRESETS } from '../presets';
 import { createRng } from '../sim/initialConditions';
 import {
@@ -12,11 +12,19 @@ import {
   mergeRadiusToSlider,
   sliderToMergeRadius,
 } from '../sim/mergers';
+import {
+  bhCaptureMultiplierOverRs,
+  C_LIGHT_KMS,
+  kerrIscoOverRs,
+} from '../sim/relativity';
 import { computeScaleRegime } from '../sim/scaleRegime';
 import {
+  BHCaptureMode,
   ColorMode,
   ComputeBackend,
+  HighFidelityConfig,
   MassDistributionType,
+  PMGridResolution,
   SimConfig,
   TimeUnit,
   VisualConfig,
@@ -41,6 +49,11 @@ interface ControlPanelProps {
     key: K,
     value: VisualConfig[K]
   ) => void;
+  onUpdateHiFiConfig: <K extends keyof HighFidelityConfig>(
+    key: K,
+    value: HighFidelityConfig[K]
+  ) => void;
+  onResetHiFiConfig: () => void;
 }
 
 const LOG_MIN = Math.log10(2);
@@ -106,6 +119,59 @@ export function trailFracToSlider(frac: number): number {
 export function sliderToTrailFrac(val: number): number {
   const t = Math.max(0, Math.min(1, val / 1000));
   return Math.pow(10, TRAIL_LOG_MIN + t * (TRAIL_LOG_MAX - TRAIL_LOG_MIN));
+}
+
+export const C_SCALE_MIN = 0.001;
+export const C_SCALE_MAX = 1.0;
+const C_SCALE_LOG_MIN = Math.log10(C_SCALE_MIN);
+const C_SCALE_LOG_MAX = Math.log10(C_SCALE_MAX);
+
+export function cScaleToSlider(scale: number): number {
+  const clamped = Math.max(C_SCALE_MIN, Math.min(C_SCALE_MAX, scale));
+  return Math.round(
+    ((Math.log10(clamped) - C_SCALE_LOG_MIN) /
+      (C_SCALE_LOG_MAX - C_SCALE_LOG_MIN)) *
+      1000
+  );
+}
+
+export function sliderToCScale(val: number): number {
+  const t = Math.max(0, Math.min(1, val / 1000));
+  if (t >= 0.995) return 1.0;
+  if (t <= 0) return C_SCALE_MIN;
+  return Math.pow(10, C_SCALE_LOG_MIN + t * (C_SCALE_LOG_MAX - C_SCALE_LOG_MIN));
+}
+
+export function formatSpeedOfLightScale(scale: number): string {
+  if (scale >= 0.999) return '1.00× c (exact)';
+  const kms = Math.round(C_LIGHT_KMS * scale);
+  const sStr =
+    scale < 0.01
+      ? scale.toFixed(4)
+      : scale < 0.1
+        ? scale.toFixed(3)
+        : scale.toFixed(2);
+  return `${sStr}× c (${kms.toLocaleString()} km/s)`;
+}
+
+export const SOFTENING_MIN = 0.1;
+export const SOFTENING_MAX = 5.0;
+const SOFT_LOG_MIN = Math.log10(SOFTENING_MIN);
+const SOFT_LOG_MAX = Math.log10(SOFTENING_MAX);
+
+export function softeningToSlider(scale: number): number {
+  const clamped = Math.max(SOFTENING_MIN, Math.min(SOFTENING_MAX, scale));
+  return Math.round(
+    ((Math.log10(clamped) - SOFT_LOG_MIN) / (SOFT_LOG_MAX - SOFT_LOG_MIN)) *
+      1000
+  );
+}
+
+export function sliderToSoftening(val: number): number {
+  const t = Math.max(0, Math.min(1, val / 1000));
+  const raw = Math.pow(10, SOFT_LOG_MIN + t * (SOFT_LOG_MAX - SOFT_LOG_MIN));
+  if (Math.abs(raw - 1.0) < 0.035) return 1.0;
+  return Math.max(SOFTENING_MIN, Math.min(SOFTENING_MAX, raw));
 }
 
 function formatTrailDuration(val: number, unit: TimeUnit): string {
@@ -240,10 +306,29 @@ export function ControlPanel({
   onSelectPreset,
   onToggleAutoApply,
   onUpdateVisual,
+  onUpdateHiFiConfig,
+  onResetHiFiConfig,
 }: ControlPanelProps) {
+  const [hiFiExpanded, setHiFiExpanded] = useState(true);
   const activePreset = GALAXY_PRESETS.find((p) => p.id === activePresetId);
   const draftRegime = computeScaleRegime(draftConfig);
   const isStellarOrSmall = draftConfig.starCount <= 1000;
+  const hiFi = visualConfig.hiFiConfig;
+  const vCharKmS =
+    (draftRegime.radiusPhys / Math.max(1e-6, draftRegime.tDyn)) *
+    draftRegime.velToKmS;
+  const grOrderParts = ['1PN'];
+  if (visualConfig.highFidelity && hiFi.bhSpin > 0.005) {
+    grOrderParts.push('1.5PN');
+  }
+  if (visualConfig.highFidelity && hiFi.gr25PN) {
+    grOrderParts.push('2.5PN');
+  }
+  const grOrderLabel = `Relativistic GR (${grOrderParts.join(' + ')})`;
+  const bhCaptureOverRs = bhCaptureMultiplierOverRs(
+    hiFi.bhCaptureMode,
+    hiFi.bhSpin
+  );
 
   const simModeHint =
     draftRegime.solverMode === 'direct'
@@ -844,6 +929,437 @@ export function ControlPanel({
           }
         />
 
+        <SliderRow
+          label="Trail Width"
+          valueDisplay={`${visualConfig.trailWidth.toFixed(1)} px`}
+          tooltip="Screen-space thickness of anti-aliased star trail ribbons (0.3–10.0 px)"
+          min={0.3}
+          max={10.0}
+          step={0.1}
+          value={visualConfig.trailWidth}
+          dimmed={!visualConfig.showTrails}
+          onChange={(v) => onUpdateVisual('trailWidth', v)}
+        />
+
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 7,
+            padding: '8px 10px',
+            borderRadius: 9,
+            background: visualConfig.highFidelity
+              ? 'rgba(91, 33, 182, 0.18)'
+              : 'rgba(15, 23, 42, 0.45)',
+            border: visualConfig.highFidelity
+              ? '1px solid rgba(167, 139, 250, 0.42)'
+              : '1px solid rgba(148, 163, 184, 0.14)',
+          }}
+        >
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: 12,
+              fontWeight: 600,
+              color: visualConfig.highFidelity ? '#ede9fe' : '#e2e8f0',
+              cursor: 'pointer',
+            }}
+            title="Enable the higher-accuracy physics pipeline (isolated vacuum FFT, 1PN/1.5PN Kerr/2.5PN GW GR, ISCO/horizon capture, Float64 Yoshida-4 up to 512 bodies, P³M up to 100k bodies, and ISM gas pressure). Disable when you want maximum simulation throughput."
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              High-Fidelity Pipeline
+              <span
+                style={{
+                  fontSize: 9.5,
+                  fontWeight: 700,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background: visualConfig.highFidelity
+                    ? 'rgba(167, 139, 250, 0.28)'
+                    : 'rgba(148, 163, 184, 0.14)',
+                  color: visualConfig.highFidelity ? '#ddd6fe' : '#94a3b8',
+                }}
+              >
+                {visualConfig.highFidelity ? 'Hi-Fi' : 'Fast'}
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              aria-label="High-fidelity physics pipeline"
+              checked={visualConfig.highFidelity}
+              onChange={(e) =>
+                onUpdateVisual('highFidelity', e.target.checked)
+              }
+              style={{ accentColor: '#a78bfa', cursor: 'pointer' }}
+            />
+          </label>
+          <div style={{ fontSize: 10.5, lineHeight: 1.35, color: '#94a3b8' }}>
+            {visualConfig.highFidelity
+              ? `${hiFi.isolatedFFT ? '2× Vacuum FFT · ' : ''}${grOrderParts.join('+')} GR · Float64 ≤512 · P³M ≤100k${hiFi.ismGasPressure ? ' · ISM' : ''}`
+              : 'Fast mode active — enable for vacuum FFT, 1.5PN/2.5PN GR & ISM pressure'}
+          </div>
+
+          {visualConfig.highFidelity && (
+            <>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  paddingTop: 5,
+                  borderTop: '1px solid rgba(167, 139, 250, 0.2)',
+                }}
+              >
+                <button
+                  type="button"
+                  aria-label="Toggle high-fidelity tuning parameters"
+                  aria-expanded={hiFiExpanded}
+                  onClick={() => setHiFiExpanded((v) => !v)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    color: '#ddd6fe',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {hiFiExpanded ? (
+                    <ChevronUp size={13} />
+                  ) : (
+                    <ChevronDown size={13} />
+                  )}
+                  <span>High-Fidelity Tuning</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onResetHiFiConfig}
+                  title="Reset all High-Fidelity tuning parameters to defaults"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    color: '#94a3b8',
+                    fontSize: 10.5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <RotateCcw size={10} />
+                  <span>Defaults</span>
+                </button>
+              </div>
+
+              {hiFiExpanded && (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    paddingTop: 2,
+                  }}
+                >
+                  {/* Modular Sub-Toggles */}
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      fontSize: 11.5,
+                      color: '#cbd5e1',
+                      cursor: 'pointer',
+                    }}
+                    title="2× zero-padded Hockney-Eastwood vacuum FFT (eliminates periodic mirror-image gravity across the domain)"
+                  >
+                    <span>Isolated Vacuum FFT (2×)</span>
+                    <input
+                      type="checkbox"
+                      aria-label="Isolated vacuum FFT"
+                      checked={hiFi.isolatedFFT}
+                      onChange={(e) =>
+                        onUpdateHiFiConfig('isolatedFFT', e.target.checked)
+                      }
+                      style={{ accentColor: '#a78bfa', cursor: 'pointer' }}
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      fontSize: 11.5,
+                      color: visualConfig.relativisticGR ? '#cbd5e1' : '#64748b',
+                      cursor: 'pointer',
+                    }}
+                    title="Peters-Mathews 2.5PN gravitational-wave radiation reaction & orbital inspiral"
+                  >
+                    <span>2.5PN GW Radiation Reaction</span>
+                    <input
+                      type="checkbox"
+                      aria-label="2.5PN gravitational-wave radiation reaction"
+                      checked={hiFi.gr25PN}
+                      onChange={(e) =>
+                        onUpdateHiFiConfig('gr25PN', e.target.checked)
+                      }
+                      style={{ accentColor: '#a78bfa', cursor: 'pointer' }}
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      fontSize: 11.5,
+                      color: '#cbd5e1',
+                      cursor: 'pointer',
+                    }}
+                    title="Isothermal ISM gas pressure (-c_s² ∇ln ρ) on disk/gas particles for Jeans pressure support"
+                  >
+                    <span>ISM Hydrodynamic Pressure</span>
+                    <input
+                      type="checkbox"
+                      aria-label="ISM hydrodynamic gas pressure"
+                      checked={hiFi.ismGasPressure}
+                      onChange={(e) =>
+                        onUpdateHiFiConfig('ismGasPressure', e.target.checked)
+                      }
+                      style={{ accentColor: '#a78bfa', cursor: 'pointer' }}
+                    />
+                  </label>
+
+                  {/* BH Capture Mode: Event Horizon vs ISCO */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        fontSize: 11,
+                        color: '#cbd5e1',
+                      }}
+                    >
+                      <span>BH Capture Threshold</span>
+                      <span
+                        className="font-mono-num"
+                        style={{ color: '#c4b5fd', fontSize: 10.5 }}
+                      >
+                        {bhCaptureOverRs.toFixed(2)} r<sub>s</sub>
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '1fr 1fr',
+                        gap: 4,
+                      }}
+                    >
+                      {(
+                        [
+                          { id: 'horizon', label: 'Horizon (r₊)' },
+                          { id: 'isco', label: 'ISCO Plunge' },
+                        ] as { id: BHCaptureMode; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`hud-btn ${
+                            hiFi.bhCaptureMode === opt.id ? 'hud-btn-active' : ''
+                          }`}
+                          onClick={() =>
+                            onUpdateHiFiConfig('bhCaptureMode', opt.id)
+                          }
+                          style={{ padding: '4px 6px', fontSize: 10.5 }}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Active PM Grid Resolution */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        fontSize: 11,
+                        color: '#cbd5e1',
+                      }}
+                    >
+                      <span>PM Active Mesh</span>
+                      <span
+                        className="font-mono-num"
+                        style={{ color: '#c4b5fd', fontSize: 10.5 }}
+                      >
+                        {hiFi.pmGridResolution === 128
+                          ? '128×128×64'
+                          : '64×64×32'}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '1fr 1fr',
+                        gap: 4,
+                      }}
+                    >
+                      {([64, 128] as PMGridResolution[]).map((res) => (
+                        <button
+                          key={res}
+                          type="button"
+                          disabled={backend === 'webgpu' && res === 128}
+                          title={
+                            res === 128
+                              ? backend === 'webgpu'
+                                ? '128×128×64 active mesh runs on the CPU Worker path (WebGPU uses 64×64×32 FFT)'
+                                : '8× more active PM mesh cells for sharper spiral-arm gravity (heavier CPU cost)'
+                              : 'Standard 64×64×32 active PM mesh (128×128×64 padded when Isolated FFT is ON)'
+                          }
+                          className={`hud-btn ${
+                            hiFi.pmGridResolution === res ? 'hud-btn-active' : ''
+                          }`}
+                          onClick={() =>
+                            onUpdateHiFiConfig('pmGridResolution', res)
+                          }
+                          style={{
+                            padding: '4px 6px',
+                            fontSize: 10.5,
+                            opacity: backend === 'webgpu' && res === 128 ? 0.45 : 1,
+                          }}
+                        >
+                          {res === 128 ? '128×128×64' : '64×64×32'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* P3M Core Neighbor Cap */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        fontSize: 11,
+                        color: '#cbd5e1',
+                      }}
+                    >
+                      <span>P³M Core Neighbor Cap</span>
+                      <span
+                        className="font-mono-num"
+                        style={{ color: '#c4b5fd', fontSize: 10.5 }}
+                      >
+                        {hiFi.p3mNeighborCap}/cell
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(3, 1fr)',
+                        gap: 4,
+                      }}
+                    >
+                      {[48, 96, 256].map((cap) => (
+                        <button
+                          key={cap}
+                          type="button"
+                          className={`hud-btn ${
+                            hiFi.p3mNeighborCap === cap ? 'hud-btn-active' : ''
+                          }`}
+                          onClick={() =>
+                            onUpdateHiFiConfig('p3mNeighborCap', cap)
+                          }
+                          style={{ padding: '4px 4px', fontSize: 10.5 }}
+                        >
+                          {cap}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Continuous Physics Sliders */}
+                  <SliderRow
+                    label="Gravity Softening (ε)"
+                    valueDisplay={`${hiFi.softeningScale.toFixed(2)}×`}
+                    tooltip="Multiplier on gravitational softening length (smaller = sharper close encounters; larger = smoother collisionless flow)"
+                    min={0}
+                    max={1000}
+                    step={1}
+                    value={softeningToSlider(hiFi.softeningScale)}
+                    onChange={(v) =>
+                      onUpdateHiFiConfig('softeningScale', sliderToSoftening(v))
+                    }
+                  />
+
+                  <SliderRow
+                    label="ISM Sound Speed (cₛ)"
+                    valueDisplay={`${hiFi.ismSoundSpeedFrac.toFixed(2)} v₀ (${Math.round(hiFi.ismSoundSpeedFrac * vCharKmS)} km/s)`}
+                    tooltip="Isothermal ISM sound speed controlling Jeans length and Toomre Q disk stability"
+                    min={0}
+                    max={0.25}
+                    step={0.01}
+                    value={hiFi.ismSoundSpeedFrac}
+                    dimmed={!hiFi.ismGasPressure}
+                    onChange={(v) =>
+                      onUpdateHiFiConfig('ismSoundSpeedFrac', v)
+                    }
+                  />
+
+                  <SliderRow
+                    label="Turning Tolerance (η)"
+                    valueDisplay={`${hiFi.turningTolerance.toFixed(3)} rad`}
+                    tooltip="Max angular velocity turn per adaptive substep (smaller = tighter precision & energy conservation; larger = faster)"
+                    min={0.005}
+                    max={0.12}
+                    step={0.005}
+                    value={hiFi.turningTolerance}
+                    dimmed={!visualConfig.adaptiveTimestep}
+                    onChange={(v) =>
+                      onUpdateHiFiConfig('turningTolerance', v)
+                    }
+                  />
+
+                  <SliderRow
+                    label="Speed of Light (cₑff)"
+                    valueDisplay={formatSpeedOfLightScale(
+                      hiFi.speedOfLightScale
+                    )}
+                    tooltip="1.00× = exact physical c (299,792 km/s); lower to exaggerate relativistic precession, frame-dragging & GW inspiral on wider orbits"
+                    min={0}
+                    max={1000}
+                    step={1}
+                    value={cScaleToSlider(hiFi.speedOfLightScale)}
+                    dimmed={!visualConfig.relativisticGR}
+                    onChange={(v) =>
+                      onUpdateHiFiConfig('speedOfLightScale', sliderToCScale(v))
+                    }
+                  />
+
+                  <SliderRow
+                    label="BH Kerr Spin (χ)"
+                    valueDisplay={`χ = ${hiFi.bhSpin.toFixed(2)}`}
+                    tooltip={`Dimensionless Kerr black-hole spin parameter (0 = Schwarzschild, 0.998 = near-extremal Kerr 1.5PN frame-dragging; prograde ISCO = ${kerrIscoOverRs(hiFi.bhSpin).toFixed(2)} r_s)`}
+                    min={0}
+                    max={0.998}
+                    step={0.01}
+                    value={hiFi.bhSpin}
+                    dimmed={!visualConfig.relativisticGR}
+                    onChange={(v) => onUpdateHiFiConfig('bhSpin', v)}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
         <label
           style={{
             display: 'flex',
@@ -876,7 +1392,11 @@ export function ControlPanel({
             color: '#cbd5e1',
             cursor: 'pointer',
           }}
-          title="Resolve close sub-grid binary encounters and cluster core collapse in 1k–25k PM runs"
+          title={
+            visualConfig.highFidelity
+              ? `Resolve close sub-grid binary encounters up to 100k PM bodies (${hiFi.p3mNeighborCap} neighbors/cell — uncheck or lower cap to 48 for faster 50k+ galaxy runs)`
+              : 'Resolve close sub-grid binary encounters and cluster core collapse in 1k–25k PM runs'
+          }
         >
           <span>Close-Encounter P³M</span>
           <input
@@ -899,9 +1419,13 @@ export function ControlPanel({
             color: '#cbd5e1',
             cursor: 'pointer',
           }}
-          title="1st-order Post-Newtonian General Relativity (perihelion precession for Black Holes and close few-body orbits)"
+          title={
+            visualConfig.highFidelity
+              ? '1PN EIH perihelion precession, optional 1.5PN Kerr Lense-Thirring frame-dragging, 2.5PN Peters-Mathews GW inspiral, BH horizon/ISCO capture, and relativistic c-limit'
+              : '1st-order Post-Newtonian General Relativity (perihelion precession for Black Holes and close few-body orbits)'
+          }
         >
-          <span>Relativistic GR (1PN)</span>
+          <span>{grOrderLabel}</span>
           <input
             type="checkbox"
             aria-label="Relativistic GR 1PN correction"

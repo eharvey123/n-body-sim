@@ -1,31 +1,33 @@
 /// <reference lib="webworker" />
 import { MergerFlashEvent } from './mergers';
-import {
-  GalaxySimulation,
-  MAX_RENDER_TRAIL_SEGMENTS,
-  TRAIL_MAX_BODIES,
-} from './galaxySim';
+import { GalaxySimulation } from './galaxySim';
 import { computeFrameSubstepCeiling, ScaleRegime } from './scaleRegime';
-import { ColorMode, SelectedBodyInfo, SimConfig, SimStats } from '../types';
+import {
+  ColorMode,
+  HighFidelityConfig,
+  SelectedBodyInfo,
+  SimConfig,
+  SimStats,
+} from '../types';
 
-const MAX_TRAIL_FLOATS =
-  (MAX_RENDER_TRAIL_SEGMENTS + TRAIL_MAX_BODIES * 2) * 2 * 7;
+const MIN_TRAIL_FLOATS = 65_536;
+
+function nextTrailFloatCap(neededFloats: number): number {
+  let cap = MIN_TRAIL_FLOATS;
+  while (cap < neededFloats) {
+    cap =
+      cap < 4_194_304
+        ? cap * 2
+        : Math.ceil((cap * 1.5) / 4096) * 4096;
+  }
+  return cap;
+}
 
 export type WorkerInMessage =
   | {
       type: 'init';
       config: SimConfig;
-      visual: {
-        adaptiveTimestep: boolean;
-        shortRangeP3M: boolean;
-        relativisticGR: boolean;
-        corotatingFrame: boolean;
-        mergersEnabled: boolean;
-        mergeRadiusKpc: number;
-        trailDurationFrac: number;
-        colorMode: ColorMode;
-        showTrails: boolean;
-      };
+      visual: WorkerVisualState;
       cameraDir: [number, number, number];
     }
   | { type: 'reset'; config: SimConfig; visual: WorkerVisualState; cameraDir: [number, number, number] }
@@ -104,6 +106,8 @@ export interface WorkerVisualState {
   adaptiveTimestep: boolean;
   shortRangeP3M: boolean;
   relativisticGR: boolean;
+  highFidelity: boolean;
+  hiFiConfig: HighFidelityConfig;
   corotatingFrame: boolean;
   mergersEnabled: boolean;
   mergeRadiusKpc: number;
@@ -168,22 +172,25 @@ function obtainRenderBuf(neededFloats: number, donated?: ArrayBuffer): Float32Ar
   return new Float32Array(neededFloats);
 }
 
-function obtainTrailBuf(donated?: ArrayBuffer): Float32Array {
-  if (donated && donated.byteLength >= MAX_TRAIL_FLOATS * 4) {
+function obtainTrailBuf(neededFloats: number, donated?: ArrayBuffer): Float32Array {
+  const reqFloats = Math.max(MIN_TRAIL_FLOATS, neededFloats);
+  if (donated && donated.byteLength >= reqFloats * 4) {
     return new Float32Array(donated);
   }
-  if (poolTrailBuf && poolTrailBuf.length >= MAX_TRAIL_FLOATS) {
+  if (poolTrailBuf && poolTrailBuf.length >= reqFloats) {
     const buf = poolTrailBuf;
     poolTrailBuf = null;
     return buf;
   }
-  return new Float32Array(MAX_TRAIL_FLOATS);
+  return new Float32Array(nextTrailFloatCap(reqFloats));
 }
 
 function applyVisual(s: GalaxySimulation, v: WorkerVisualState): void {
   s.adaptiveTimestep = v.adaptiveTimestep;
   s.shortRangeP3M = v.shortRangeP3M;
   s.relativisticGR = v.relativisticGR;
+  s.highFidelity = v.highFidelity;
+  s.hiFiConfig = { ...v.hiFiConfig };
   if (s.corotatingFrame !== v.corotatingFrame) {
     s.corotatingFrame = v.corotatingFrame;
     lastCorotate = v.corotatingFrame;
@@ -248,13 +255,16 @@ function emitFrame(
 
   if (needTrails) {
     if (visual.showTrails) {
-      trailBuf = obtainTrailBuf(donatedTrail);
-      trailVertCount = sim.packTrailBuffer(
-        trailBuf,
-        visual.trailDurationFrac * sim.regime.maxTrailDuration,
-        true
-      );
-      transfers.push(trailBuf.buffer);
+      const trailDurPhys =
+        visual.trailDurationFrac * sim.regime.maxTrailDuration;
+      const neededTrailFloats = sim.getRequiredTrailFloats(trailDurPhys, true);
+      if (neededTrailFloats > 0) {
+        trailBuf = obtainTrailBuf(neededTrailFloats, donatedTrail);
+        trailVertCount = sim.packTrailBuffer(trailBuf, trailDurPhys, true);
+        transfers.push(trailBuf.buffer);
+      } else if (donatedTrail) {
+        poolTrailBuf = new Float32Array(donatedTrail);
+      }
     } else if (donatedTrail) {
       poolTrailBuf = new Float32Array(donatedTrail);
     }
@@ -319,7 +329,7 @@ self.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
     applyVisual(sim, m.visual);
     const dt = sim.regime.dtPhys * m.timeStepScale;
     sim.step(dt);
-    if (sim.mergersEnabled && sim.count > 128) {
+    if (sim.mergersEnabled && sim.count > sim.float64Limit) {
       sim.resolveMergers();
     }
     dirtyEpoch++;
@@ -397,29 +407,31 @@ self.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
       sim.selectBody(pickedIdx);
       dirtyEpoch++;
       if (m.visual.showTrails) {
-        trailBuf = obtainTrailBuf();
-        trailVertCount = sim.packTrailBuffer(
-          trailBuf,
-          m.visual.trailDurationFrac * sim.regime.maxTrailDuration,
-          true
-        );
+        const trailDurPhys =
+          m.visual.trailDurationFrac * sim.regime.maxTrailDuration;
+        const neededTrailFloats = sim.getRequiredTrailFloats(trailDurPhys, true);
+        if (neededTrailFloats > 0) {
+          trailBuf = obtainTrailBuf(neededTrailFloats);
+          trailVertCount = sim.packTrailBuffer(trailBuf, trailDurPhys, true);
+          transfers.push(trailBuf.buffer);
+        }
         trailsUpdated = true;
         lastTrailPackedEpoch = dirtyEpoch;
-        transfers.push(trailBuf.buffer);
       }
     } else if (sim.selectedBodyIdx !== null) {
       sim.selectBody(null);
       dirtyEpoch++;
       if (m.visual.showTrails) {
-        trailBuf = obtainTrailBuf();
-        trailVertCount = sim.packTrailBuffer(
-          trailBuf,
-          m.visual.trailDurationFrac * sim.regime.maxTrailDuration,
-          true
-        );
+        const trailDurPhys =
+          m.visual.trailDurationFrac * sim.regime.maxTrailDuration;
+        const neededTrailFloats = sim.getRequiredTrailFloats(trailDurPhys, true);
+        if (neededTrailFloats > 0) {
+          trailBuf = obtainTrailBuf(neededTrailFloats);
+          trailVertCount = sim.packTrailBuffer(trailBuf, trailDurPhys, true);
+          transfers.push(trailBuf.buffer);
+        }
         trailsUpdated = true;
         lastTrailPackedEpoch = dirtyEpoch;
-        transfers.push(trailBuf.buffer);
       }
     }
     const res: WorkerOutMessage = {
@@ -456,7 +468,7 @@ self.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
 
       if (
         sim.mergersEnabled &&
-        sim.count > 128 &&
+        sim.count > sim.float64Limit &&
         (sim.count <= 100_000 || ++mergeFrameTick % 3 === 0)
       ) {
         sim.resolveMergers();

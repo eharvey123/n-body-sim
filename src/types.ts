@@ -31,7 +31,12 @@ export type SystemMorphology =
   | 'polar-tidal-stream'
   | 'figure-eight'
   | 'trojan-lagrange'
-  | 'smbh-slingshot';
+  | 'smbh-slingshot'
+  | 'bbh-inspiral'
+  | 'sgr-a-rosette'
+  | 'kerr-frame-drag'
+  | 'isco-accretion'
+  | 'triple-bh-kozai';
 
 export type GalaxyPhase =
   | 'Binary Orbit'
@@ -77,6 +82,35 @@ export interface SimConfig {
 
 export type SpawnObjectKind = 'star' | 'heavy' | 'black-hole' | 'cluster';
 
+export type BHCaptureMode = 'horizon' | 'isco';
+
+export type PMGridResolution = 64 | 128;
+
+export interface HighFidelityConfig {
+  /** Use 2× zero-padded Hockney-Eastwood FFT for exact vacuum boundary conditions. */
+  isolatedFFT: boolean;
+  /** Include 2.5PN Peters-Mathews gravitational-wave radiation reaction & inspiral. */
+  gr25PN: boolean;
+  /** Apply isothermal ISM gas pressure (-c_s^2 grad ln(rho)) to disk/gas particles. */
+  ismGasPressure: boolean;
+  /** Black-hole merger capture threshold: Kerr event horizon r_+ or prograde ISCO. */
+  bhCaptureMode: BHCaptureMode;
+  /** Gravitational softening multiplier (0.1× to 5.0× default softening). */
+  softeningScale: number;
+  /** ISM gas sound speed as a fraction of characteristic orbital speed (0.0 to 0.25). */
+  ismSoundSpeedFrac: number;
+  /** Adaptive turning-angle tolerance in radians (0.005 to 0.12; lower = stricter). */
+  turningTolerance: number;
+  /** Effective speed-of-light multiplier (0.001× to 1.0× physical c; 1.0 = exact real c). */
+  speedOfLightScale: number;
+  /** Dimensionless Kerr black-hole spin parameter chi in [0, 0.998] (1.5PN frame-dragging). */
+  bhSpin: number;
+  /** P³M maximum neighbor visits per spatial-hash cell (48, 96, or 256). */
+  p3mNeighborCap: number;
+  /** Active Particle-Mesh FFT resolution (64 = 64×64×32, 128 = 128×128×64). */
+  pmGridResolution: PMGridResolution;
+}
+
 export interface VisualConfig {
   exposure: number;
   starSize: number;
@@ -85,9 +119,12 @@ export interface VisualConfig {
   showReferenceGrid: boolean;
   showTrails: boolean;
   trailDurationFrac: number;
+  trailWidth: number;
   adaptiveTimestep: boolean;
   shortRangeP3M: boolean;
   relativisticGR: boolean;
+  highFidelity: boolean;
+  hiFiConfig: HighFidelityConfig;
   corotatingFrame: boolean;
   mergersEnabled: boolean;
   mergeRadiusKpc: number;
@@ -110,6 +147,8 @@ export interface SimStats {
   starsPerBody: number;
   solverMode: SolverMode;
   backend: ComputeBackend;
+  /** Whether the High-Fidelity Physics Pipeline (2× isolated FFT, 1PN+2.5PN GR, extended P³M & Float64) is active. */
+  highFidelity?: boolean;
   adaptiveFactor: number;
   regimeKind: ScaleRegimeKind;
   lengthUnit: LengthUnit;
@@ -136,11 +175,17 @@ export interface SimStats {
   mergedCount: number;
 }
 
+export interface PresetVisualOverride
+  extends Partial<Omit<VisualConfig, 'hiFiConfig'>> {
+  hiFiConfig?: Partial<HighFidelityConfig>;
+}
+
 export interface GalaxyPreset {
   id: string;
   name: string;
   description: string;
   config: Partial<SimConfig>;
+  recommendedVisual?: PresetVisualOverride;
 }
 
 export interface SelectedBodyInfo {

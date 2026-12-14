@@ -11,7 +11,14 @@ uniform float uWorldScale;
 out vec3 vColor;
 
 void main() {
-  gl_Position = uViewProj * vec4(aPos * uWorldScale, 1.0);
+  vec4 clip = uViewProj * vec4(aPos, 0.0);
+  if (clip.w <= 0.0) {
+    gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+    gl_PointSize = 0.0;
+    vColor = vec3(0.0);
+    return;
+  }
+  gl_Position = vec4(clip.xy, 0.9999 * clip.w, clip.w);
   gl_PointSize = aSize * uDpr;
   vColor = aColor;
 }
@@ -57,25 +64,95 @@ void main() {
 
 export const TRAIL_VERT = `#version 300 es
 precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec4 aColor;
+layout(location = 0) in vec3 aPos0;
+layout(location = 1) in vec4 aCol0;
+layout(location = 2) in vec3 aPos1;
+layout(location = 3) in vec4 aCol1;
 
 uniform mat4 uViewProj;
+uniform vec2 uViewport;
+uniform float uTrailWidth;
+uniform float uDpr;
+
 out vec4 vColor;
+out float vEdgeDist;
+out float vHalfWidth;
+out float vSubFade;
 
 void main() {
-  gl_Position = uViewProj * vec4(aPos, 1.0);
-  vColor = aColor;
+  vec4 c0 = uViewProj * vec4(aPos0, 1.0);
+  vec4 c1 = uViewProj * vec4(aPos1, 1.0);
+  vec4 col0 = aCol0;
+  vec4 col1 = aCol1;
+
+  if (c0.w <= 1e-4 && c1.w <= 1e-4) {
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    vColor = vec4(0.0);
+    vEdgeDist = 0.0;
+    vHalfWidth = 1.0;
+    vSubFade = 0.0;
+    return;
+  }
+  if (c0.w <= 1e-4) {
+    float t = (1e-4 - c0.w) / max(1e-6, c1.w - c0.w);
+    c0 = mix(c0, c1, t);
+    col0 = mix(col0, col1, t);
+  } else if (c1.w <= 1e-4) {
+    float t = (1e-4 - c1.w) / max(1e-6, c0.w - c1.w);
+    c1 = mix(c1, c0, t);
+    col1 = mix(col1, col0, t);
+  }
+
+  vec2 s0 = (c0.xy / c0.w) * 0.5 * uViewport;
+  vec2 s1 = (c1.xy / c1.w) * 0.5 * uViewport;
+  vec2 seg = s1 - s0;
+  float segLen = length(seg);
+  if (segLen < 1e-4) {
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    vColor = vec4(0.0);
+    vEdgeDist = 0.0;
+    vHalfWidth = 1.0;
+    vSubFade = 0.0;
+    return;
+  }
+
+  vec2 dir = seg / segLen;
+  vec2 perp = vec2(-dir.y, dir.x);
+
+  float isEnd = float(gl_VertexID >> 1);
+  float side = (gl_VertexID & 1) == 0 ? -1.0 : 1.0;
+
+  float widthPx = max(0.3, uTrailWidth * uDpr);
+  float halfWidth = 0.5 * widthPx;
+  float expandPx = halfWidth + 0.5;
+  float subFade = clamp(widthPx / 1.15, 0.28, 1.0);
+
+  vec4 c = mix(c0, c1, isEnd);
+  c.xy += (perp * side * expandPx) * (2.0 / uViewport) * c.w;
+
+  gl_Position = c;
+  vColor = mix(col0, col1, isEnd);
+  vEdgeDist = side * expandPx;
+  vHalfWidth = halfWidth;
+  vSubFade = subFade;
 }
 `;
 
 export const TRAIL_FRAG = `#version 300 es
 precision highp float;
 in vec4 vColor;
+in float vEdgeDist;
+in float vHalfWidth;
+in float vSubFade;
 out vec4 fragColor;
 
 void main() {
-  fragColor = vec4(vColor.rgb * vColor.a, vColor.a);
+  float dist = abs(vEdgeDist);
+  float aa = 1.0 - smoothstep(max(0.0, vHalfWidth - 0.5), vHalfWidth + 0.5, dist);
+  float a = vColor.a * aa * vSubFade;
+  if (a <= 0.001) discard;
+  // Blend mode is (SRC_ALPHA, ONE): keep flat full-width intensity and linear 1px edge AA
+  fragColor = vec4(vColor.rgb * vColor.a, a);
 }
 `;
 
@@ -165,7 +242,9 @@ uniform sampler2D uScene;
 out vec4 fragColor;
 
 void main() {
-  vec3 col = texture(uScene, vUv).rgb;
+  vec4 s = texture(uScene, vUv);
+  // Scene alpha masks bloom to stars/black holes/flashes so wide trails stay razor-sharp
+  vec3 col = s.rgb * min(1.0, s.a * 4.0);
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   float soft = max(0.0, lum - 0.32) / (lum + 0.45);
   fragColor = vec4(col * soft, 1.0);

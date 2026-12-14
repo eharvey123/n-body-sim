@@ -18,6 +18,8 @@ function toWorkerVisual(v: VisualConfig): WorkerVisualState {
     adaptiveTimestep: v.adaptiveTimestep,
     shortRangeP3M: v.shortRangeP3M,
     relativisticGR: v.relativisticGR,
+    highFidelity: v.highFidelity,
+    hiFiConfig: { ...v.hiFiConfig },
     corotatingFrame: v.corotatingFrame,
     mergersEnabled: v.mergersEnabled,
     mergeRadiusKpc: v.mergeRadiusKpc,

@@ -49,9 +49,8 @@ fn vsMain(
   var out: VSOut;
   let star = bgStars[iid];
   let corner = QUAD_CORNERS[vid];
-  let worldScale = ru.forwardDir.w;
 
-  var clip = ru.viewProj * vec4<f32>(star.posSize.xyz * worldScale, 1.0);
+  var clip = ru.viewProj * vec4<f32>(star.posSize.xyz, 0.0);
   if (clip.w <= 0.0) {
     out.pos = vec4<f32>(0.0, 0.0, -2.0, 1.0);
     out.color = vec3<f32>(0.0);
@@ -62,6 +61,7 @@ fn vsMain(
   let px = star.posSize.w * ru.viewport.z;
   clip.x += corner.x * (px / ru.viewport.x) * clip.w;
   clip.y += corner.y * (px / ru.viewport.y) * clip.w;
+  clip.z = 0.9999 * clip.w;
 
   out.pos = clip;
   out.color = star.colorPad.rgb;
@@ -117,7 +117,19 @@ ${RENDER_UNIFORMS_WGSL}
 struct VSOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) color: vec4<f32>,
+  @location(1) edgeDist: f32,
+  @location(2) halfWidth: f32,
+  @location(3) subFade: f32,
 };
+
+const TRAIL_QUAD = array<vec2<f32>, 6>(
+  vec2<f32>(0.0, -1.0),
+  vec2<f32>(0.0, 1.0),
+  vec2<f32>(1.0, -1.0),
+  vec2<f32>(1.0, -1.0),
+  vec2<f32>(0.0, 1.0),
+  vec2<f32>(1.0, 1.0)
+);
 
 const STELLAR_PAL = array<vec3<f32>, 5>(
   vec3<f32>(0.68, 0.86, 1.38),
@@ -128,20 +140,26 @@ const STELLAR_PAL = array<vec3<f32>, 5>(
 );
 
 @vertex
-fn vsMain(@builtin(vertex_index) vid: u32) -> VSOut {
+fn vsMain(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) segIdx: u32
+) -> VSOut {
   var out: VSOut;
+  out.pos = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+  out.color = vec4<f32>(0.0);
+  out.edgeDist = 0.0;
+  out.halfWidth = 1.0;
+  out.subFade = 0.0;
+
   let samples = ru.trailInfo.x;
   let oldestSlot = ru.trailInfo.y;
   let trailLen = ru.trailInfo.w;
 
   if (samples == 0u) {
-    out.pos = vec4<f32>(0.0, 0.0, -2.0, 1.0);
-    out.color = vec4<f32>(0.0);
     return out;
   }
 
-  let segIdx = vid >> 1u;
-  let isEnd = (vid & 1u) == 1u;
+  let corner = TRAIL_QUAD[vid];
   let b = segIdx / samples;
   let s = segIdx % samples;
 
@@ -272,18 +290,62 @@ fn vsMain(@builtin(vertex_index) vid: u32) -> VSOut {
     }
   }
 
-  let finalPos = select(xyz0, pos1, isEnd);
-  let finalAlpha = select(alpha0, alpha1, isEnd);
+  var c0 = ru.viewProj * vec4<f32>(xyz0, 1.0);
+  var c1 = ru.viewProj * vec4<f32>(pos1, 1.0);
+  var a0 = alpha0;
+  var a1 = alpha1;
 
-  out.pos = ru.viewProj * vec4<f32>(finalPos, 1.0);
-  out.color = vec4<f32>(rgb, finalAlpha);
+  if (c0.w <= 1e-4 && c1.w <= 1e-4) {
+    return out;
+  }
+  if (c0.w <= 1e-4) {
+    let t = (1e-4 - c0.w) / max(1e-6, c1.w - c0.w);
+    c0 = mix(c0, c1, t);
+    a0 = mix(a0, a1, t);
+  } else if (c1.w <= 1e-4) {
+    let t = (1e-4 - c1.w) / max(1e-6, c0.w - c1.w);
+    c1 = mix(c1, c0, t);
+    a1 = mix(a1, a0, t);
+  }
+
+  let vp = ru.viewport.xy;
+  let s0 = (c0.xy / c0.w) * 0.5 * vp;
+  let s1 = (c1.xy / c1.w) * 0.5 * vp;
+  let seg = s1 - s0;
+  let segLen = length(seg);
+  if (segLen < 1e-4) {
+    return out;
+  }
+
+  let dir = seg / segLen;
+  let perp = vec2<f32>(-dir.y, dir.x);
+  let widthPx = max(0.3, ru.selParams.w * ru.viewport.z);
+  let halfWidth = 0.5 * widthPx;
+  let expandPx = halfWidth + 0.5;
+  let subFade = clamp(widthPx / 1.15, 0.28, 1.0);
+
+  let isEndF = corner.x;
+  let side = corner.y;
+  var c = mix(c0, c1, isEndF);
+  let offsetNdc = (perp * side * expandPx) * (2.0 / vp) * c.w;
+  c = vec4<f32>(c.xy + offsetNdc, c.zw);
+
+  out.pos = c;
+  out.color = vec4<f32>(rgb, mix(a0, a1, isEndF));
+  out.edgeDist = side * expandPx;
+  out.halfWidth = halfWidth;
+  out.subFade = subFade;
   return out;
 }
 
 @fragment
 fn fsMain(in: VSOut) -> @location(0) vec4<f32> {
-  if (in.color.a <= 0.001) { discard; }
-  return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
+  let dist = abs(in.edgeDist);
+  let aa = 1.0 - smoothstep(max(0.0, in.halfWidth - 0.5), in.halfWidth + 0.5, dist);
+  let a = in.color.a * aa * in.subFade;
+  if (a <= 0.001) { discard; }
+  // Blend mode is (src-alpha, one): keep flat full-width intensity and linear 1px edge AA
+  return vec4<f32>(in.color.rgb * in.color.a, a);
 }
 `;
 
@@ -626,7 +688,8 @@ ${FULLSCREEN_VS_WGSL}
 
 @fragment
 fn fsMain(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-  let col = textureSample(uScene, uSampler, uv).rgb;
+  let s = textureSample(uScene, uSampler, uv);
+  let col = s.rgb * min(1.0, s.a * 4.0);
   let lum = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
   let soft = max(0.0, lum - 0.32) / (lum + 0.45);
   return vec4<f32>(col * soft, 1.0);

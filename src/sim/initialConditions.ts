@@ -1,6 +1,7 @@
 import { SimConfig } from '../types';
 import { sampleMassDistribution } from './massDistribution';
-import { ScaleRegime } from './scaleRegime';
+import { C_LIGHT_KMS } from './relativity';
+import { isRelativisticBHRegime, ScaleRegime } from './scaleRegime';
 
 /**
  * Deterministic 32-bit PRNG (Mulberry32).
@@ -725,6 +726,298 @@ function generateSmbhSlingshot(
   };
 }
 
+function generateRelativisticBHSystem(
+  config: SimConfig,
+  regime: ScaleRegime,
+  rng: () => number
+): InitialCloudBuffers {
+  const n = regime.effectiveBodies;
+  const pos = new Float32Array(n * 3);
+  const vel = new Float32Array(n * 3);
+  const mass = new Float32Array(n);
+  const type = new Uint8Array(n);
+  const ignition = new Float32Array(n);
+  const starburst = new Float32Array(n);
+  const sizeFactor = new Float32Array(n);
+
+  const R = regime.radiusPhys;
+  const G = regime.G;
+  const cPhys = C_LIGHT_KMS / Math.max(1e-9, regime.velToKmS);
+  const invC2 = 1 / (cPhys * cPhys);
+  const totalBHMass = regime.baryonMass;
+  const spinScale = Math.max(0.25, config.initialSpin);
+
+  if (config.morphology === 'bbh-inspiral') {
+    const mBH = 0.5 * totalBHMass;
+    const a0 = 0.88 * R; // ~52.8 AU at R=60 -> ~11-12 orbits before ISCO chirp merger
+    const vNewt = 0.5 * Math.sqrt((G * totalBHMass) / a0);
+    const u1pn = (G * mBH * invC2) / a0;
+    const pnFactor = Math.sqrt(
+      Math.max(0.5, (1 - 9 * u1pn) / Math.max(0.5, 1 - 3.5 * u1pn))
+    );
+    const vBH = vNewt * pnFactor * spinScale;
+
+    mass[0] = mBH;
+    mass[1] = mBH;
+    pos[0] = -0.5 * a0; pos[1] = 0; pos[2] = 0;
+    pos[3] = +0.5 * a0; pos[4] = 0; pos[5] = 0;
+    vel[0] = 0; vel[1] = -vBH; vel[2] = 0;
+    vel[3] = 0; vel[4] = +vBH; vel[5] = 0;
+    type[0] = 3; type[1] = 3;
+    ignition[0] = 1; ignition[1] = 1;
+    starburst[0] = 0.5; starburst[1] = 0.5;
+    sizeFactor[0] = 5.4; sizeFactor[1] = 5.4;
+
+    // Circumbinary tracer stars orbiting outside the inspiraling BH pair
+    for (let i = 2; i < n; i++) {
+      const frac = (i - 2) / Math.max(1, n - 2);
+      const rad = R * (1.75 + 1.1 * frac);
+      const theta = frac * Math.PI * 2 + (rng() - 0.5) * 0.25;
+      const inc = (rng() - 0.5) * 0.16;
+      const vCirc = Math.sqrt((G * totalBHMass) / rad) * spinScale;
+      const lx = rad * Math.cos(theta);
+      const ly = rad * Math.sin(theta);
+      const lvx = -Math.sin(theta) * vCirc;
+      const lvy = Math.cos(theta) * vCirc;
+      const [rx, ry, rz] = rotateTilt(lx, ly, 0, inc, 0);
+      const [rvx, rvy, rvz] = rotateTilt(lvx, lvy, 0, inc, 0);
+      const i3 = i * 3;
+      pos[i3] = rx; pos[i3 + 1] = ry; pos[i3 + 2] = rz;
+      vel[i3] = rvx; vel[i3 + 1] = rvy; vel[i3 + 2] = rvz;
+      mass[i] = 1.0;
+      type[i] = i % 2 === 0 ? 0 : 1;
+      ignition[i] = 1.0;
+      starburst[i] = 0.5;
+      sizeFactor[i] = 1.8;
+    }
+  } else if (config.morphology === 'sgr-a-rosette') {
+    const mBH = totalBHMass;
+    mass[0] = mBH;
+    pos[0] = 0; pos[1] = 0; pos[2] = 0;
+    vel[0] = 0; vel[1] = 0; vel[2] = 0;
+    type[0] = 3;
+    ignition[0] = 1.0;
+    starburst[0] = 0.5;
+    sizeFactor[0] = 5.2;
+
+    // Eccentric S-stars launched at apoapsis so every flyby paints a crisp 1PN rosette
+    const starCount = n - 1;
+    for (let k = 0; k < starCount; k++) {
+      const i = k + 1;
+      const frac = starCount > 1 ? k / (starCount - 1) : 0;
+      const a = R * (0.52 + 0.44 * frac);
+      const ecc = 0.80 - 0.08 * frac; // periapsis ~ 5-11 r_s -> 25°-48° prograde precession/orbit
+      const rApo = a * (1 + ecc);
+      const vApo = Math.sqrt(((G * mBH) / a) * ((1 - ecc) / (1 + ecc))) * spinScale;
+      const omega = (k / Math.max(1, starCount)) * Math.PI * 2;
+      const inc = ((k % 3) - 1) * 0.24; // subtle 3D inclination spread
+
+      // Start at apoapsis along local +X rotated by omega, then tilted by inc
+      const cW = Math.cos(omega);
+      const sW = Math.sin(omega);
+      const lx = rApo * cW;
+      const ly = rApo * sW;
+      const lvx = -vApo * sW;
+      const lvy = vApo * cW;
+      const [rx, ry, rz] = rotateTilt(lx, ly, 0, inc, 0.12 * (k % 2));
+      const [rvx, rvy, rvz] = rotateTilt(lvx, lvy, 0, inc, 0.12 * (k % 2));
+      const i3 = i * 3;
+      pos[i3] = rx; pos[i3 + 1] = ry; pos[i3 + 2] = rz;
+      vel[i3] = rvx; vel[i3 + 1] = rvy; vel[i3 + 2] = rvz;
+      mass[i] = 1.0;
+      type[i] = 0;
+      ignition[i] = 1.0;
+      starburst[i] = 0.65;
+      sizeFactor[i] = 2.05;
+    }
+  } else if (config.morphology === 'kerr-frame-drag') {
+    const mBH = totalBHMass;
+    const rg = G * mBH * invC2;
+    mass[0] = mBH;
+    pos[0] = 0; pos[1] = 0; pos[2] = 0;
+    vel[0] = 0; vel[1] = 0; vel[2] = 0;
+    type[0] = 3;
+    ignition[0] = 1.0;
+    starburst[0] = 0.5;
+    sizeFactor[0] = 5.4;
+
+    // Bodies 1..4: equatorial prograde vs retrograde comparison stars
+    const eqRadii = [0.34 * R, 0.34 * R, 0.52 * R, 0.52 * R];
+    const eqDirs = [1, -1, 1, -1];
+    const eqAngles = [0, Math.PI, Math.PI * 0.5, Math.PI * 1.5];
+    const eqCount = Math.min(4, Math.max(0, n - 1));
+    for (let k = 0; k < eqCount; k++) {
+      const i = k + 1;
+      const i3 = i * 3;
+      const rad = eqRadii[k];
+      const ang = eqAngles[k];
+      const dir = eqDirs[k];
+      const vCirc =
+        Math.sqrt(((G * mBH) / rad) * Math.max(0.55, 1 - (3 * rg) / rad)) *
+        spinScale;
+      pos[i3] = rad * Math.cos(ang);
+      pos[i3 + 1] = rad * Math.sin(ang);
+      pos[i3 + 2] = 0;
+      vel[i3] = -Math.sin(ang) * vCirc * dir;
+      vel[i3 + 1] = Math.cos(ang) * vCirc * dir;
+      vel[i3 + 2] = 0;
+      mass[i] = 1.0;
+      type[i] = dir > 0 ? 0 : 1;
+      ignition[i] = 1.0;
+      starburst[i] = 0.6;
+      sizeFactor[i] = 2.0;
+    }
+
+    // Remaining bodies: 4 nested circular rings all in a 65°-tilted plane to reveal 1/r³ Lense-Thirring twist
+    const ringRadii = [0.30 * R, 0.42 * R, 0.56 * R, 0.76 * R];
+    const tiltRad = (65 * Math.PI) / 180;
+    const rem = Math.max(0, n - 1 - eqCount);
+    for (let k = 0; k < rem; k++) {
+      const i = 1 + eqCount + k;
+      const ringIdx = k % ringRadii.length;
+      const slotInRing = Math.floor(k / ringRadii.length);
+      const countInRing = Math.ceil((rem - ringIdx) / ringRadii.length);
+      const rad = ringRadii[ringIdx];
+      const ang = (slotInRing / Math.max(1, countInRing)) * Math.PI * 2 + ringIdx * 0.35;
+      const vCirc =
+        Math.sqrt(((G * mBH) / rad) * Math.max(0.55, 1 - (3 * rg) / rad)) *
+        spinScale;
+      const lx = rad * Math.cos(ang);
+      const ly = rad * Math.sin(ang);
+      const lvx = -Math.sin(ang) * vCirc;
+      const lvy = Math.cos(ang) * vCirc;
+      const [rx, ry, rz] = rotateTilt(lx, ly, 0, tiltRad, 0);
+      const [rvx, rvy, rvz] = rotateTilt(lvx, lvy, 0, tiltRad, 0);
+      const i3 = i * 3;
+      pos[i3] = rx; pos[i3 + 1] = ry; pos[i3 + 2] = rz;
+      vel[i3] = rvx; vel[i3 + 1] = rvy; vel[i3 + 2] = rvz;
+      mass[i] = 1.0;
+      type[i] = ringIdx < 2 ? 0 : 2;
+      ignition[i] = 1.0;
+      starburst[i] = ringIdx === 0 ? 0.85 : 0.45;
+      sizeFactor[i] = 1.9;
+    }
+  } else if (config.morphology === 'isco-accretion') {
+    const mBH = totalBHMass;
+    const rg = G * mBH * invC2;
+    const rs = 2 * rg;
+    mass[0] = mBH;
+    pos[0] = 0; pos[1] = 0; pos[2] = 0;
+    vel[0] = 0; vel[1] = 0; vel[2] = 0;
+    type[0] = 3;
+    ignition[0] = 1.0;
+    starburst[0] = 0.5;
+    sizeFactor[0] = 5.6;
+
+    // 99 accretion clumps spanning 1.32 r_s (survives Kerr chi=0.95 ISCO!) to 8.1 r_s
+    const ringCount = n - 1;
+    const rMin = 1.32 * rs;
+    const rMax = Math.max(8.0 * rs, R);
+    for (let k = 0; k < ringCount; k++) {
+      const i = k + 1;
+      const i3 = i * 3;
+      const u = ringCount > 1 ? k / (ringCount - 1) : 0.5;
+      const rad = rMin + (rMax - rMin) * Math.pow(u, 1.15);
+      const ang = k * 2.39996323 + (rng() - 0.5) * 0.08; // golden-angle spiral spacing
+      const zOff = sampleGaussian(rng) * 0.015 * rad;
+      const vCirc =
+        Math.sqrt(((G * mBH) / rad) * Math.max(0.55, 1 - (3 * rg) / rad)) *
+        spinScale;
+
+      pos[i3] = rad * Math.cos(ang);
+      pos[i3 + 1] = rad * Math.sin(ang);
+      pos[i3 + 2] = zOff;
+      vel[i3] = -Math.sin(ang) * vCirc;
+      vel[i3 + 1] = Math.cos(ang) * vCirc;
+      vel[i3 + 2] = sampleGaussian(rng) * 0.006 * vCirc;
+      mass[i] = 1.0;
+      // Highlight inner ISCO survival zone (r < 3 r_s) as hot gold plasma vs outer blue disk
+      type[i] = rad < 3.0 * rs ? 1 : 0;
+      ignition[i] = 1.0;
+      starburst[i] = rad < 3.0 * rs ? 0.95 : 0.45;
+      sizeFactor[i] = rad < 3.0 * rs ? 1.85 : 1.55;
+    }
+  } else {
+    // 'triple-bh-kozai': tight eccentric inner BH binary + heavy 78°-inclined outer third BH
+    const m0 = (6 / 27) * totalBHMass;
+    const m1 = (6 / 27) * totalBHMass;
+    const m2 = (15 / 27) * totalBHMass;
+    const mIn = m0 + m1;
+    const aIn = 0.40 * R;
+    const eIn = 0.45;
+    const rApoIn = aIn * (1 + eIn);
+    const vRelApo =
+      Math.sqrt(((G * mIn) / aIn) * ((1 - eIn) / (1 + eIn))) * spinScale;
+
+    mass[0] = m0;
+    mass[1] = m1;
+    pos[0] = -0.5 * rApoIn; pos[1] = 0; pos[2] = 0;
+    pos[3] = +0.5 * rApoIn; pos[4] = 0; pos[5] = 0;
+    vel[0] = 0; vel[1] = -0.5 * vRelApo; vel[2] = 0;
+    vel[3] = 0; vel[4] = +0.5 * vRelApo; vel[5] = 0;
+    type[0] = 3; type[1] = 3;
+    ignition[0] = 1; ignition[1] = 1;
+    starburst[0] = 0.6; starburst[1] = 0.6;
+    sizeFactor[0] = 4.9; sizeFactor[1] = 4.9;
+
+    if (n >= 3) {
+      const aOut = 1.55 * R;
+      const vOutRel = Math.sqrt((G * totalBHMass) / aOut) * spinScale;
+      const incOut = (78 * Math.PI) / 180;
+      const fOut = mIn / totalBHMass;
+      const fIn = m2 / totalBHMass;
+      const vOutY = vOutRel * Math.cos(incOut);
+      const vOutZ = vOutRel * Math.sin(incOut);
+
+      // Shift inner pair relative to triple barycenter
+      pos[0] -= fIn * aOut;
+      pos[3] -= fIn * aOut;
+      vel[1] -= fIn * vOutY;
+      vel[2] -= fIn * vOutZ;
+      vel[4] -= fIn * vOutY;
+      vel[5] -= fIn * vOutZ;
+
+      mass[2] = m2;
+      pos[6] = fOut * aOut; pos[7] = 0; pos[8] = 0;
+      vel[6] = 0; vel[7] = fOut * vOutY; vel[8] = fOut * vOutZ;
+      type[2] = 3;
+      ignition[2] = 1;
+      starburst[2] = 0.6;
+      sizeFactor[2] = 5.5;
+    }
+
+    for (let i = 3; i < n; i++) {
+      const rad = R * (2.2 + 0.3 * (i - 3));
+      const ang = i * 1.9;
+      const vC = Math.sqrt((G * totalBHMass) / rad);
+      const i3 = i * 3;
+      pos[i3] = rad * Math.cos(ang); pos[i3 + 1] = rad * Math.sin(ang); pos[i3 + 2] = 0;
+      vel[i3] = -Math.sin(ang) * vC; vel[i3 + 1] = Math.cos(ang) * vC; vel[i3 + 2] = 0;
+      mass[i] = 1.0;
+      type[i] = 0;
+      ignition[i] = 1;
+      sizeFactor[i] = 1.7;
+    }
+  }
+
+  let exactMass = 0;
+  for (let i = 0; i < n; i++) exactMass += mass[i];
+  zeroCenterOfMass(pos, vel, mass, n);
+  const refRho = exactMass / Math.max(1, (4 / 3) * Math.PI * R * R * R);
+
+  return {
+    pos,
+    vel,
+    mass,
+    type,
+    ignition,
+    starburst,
+    sizeFactor,
+    totalBaryonMass: exactMass,
+    refRho,
+  };
+}
+
 /**
  * Generates initial conditions tailored to the physical regime and user-defined mass distribution:
  * - N === 2: Exact Keplerian binary around shared barycenter
@@ -753,6 +1046,10 @@ export function generateProtogalacticCloud(
   const isCentral = config.massDistribution === 'central-dominant';
 
   const mass = sampleMassDistribution(n, totalBaryonMass, config, rng);
+
+  if (isRelativisticBHRegime(config.morphology)) {
+    return generateRelativisticBHSystem(config, regime, rng);
+  }
 
   if (n > 25) {
     if (config.morphology === 'galaxy-merger') {

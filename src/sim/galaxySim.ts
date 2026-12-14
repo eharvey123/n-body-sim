@@ -1,6 +1,8 @@
+import { DEFAULT_HIFI_CONFIG } from '../presets';
 import {
   ColorMode,
   GalaxyPhase,
+  HighFidelityConfig,
   SelectedBodyInfo,
   SimConfig,
   SimStats,
@@ -19,7 +21,17 @@ import {
 } from './mergers';
 import { ShortRangeP3M } from './p3m';
 import { ParticleMeshSolver } from './pmSolver';
-import { computeScaleRegime, ScaleRegime } from './scaleRegime';
+import {
+  bhCaptureMultiplierOverRs,
+  C_LIGHT_KMS,
+  computePostNewtonianPairAccel,
+  PostNewtonianPairOut,
+} from './relativity';
+import {
+  computeScaleRegime,
+  isRelativisticBHRegime,
+  ScaleRegime,
+} from './scaleRegime';
 import { buildRotationCurves, integratePreviewArc } from './telemetry';
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -31,7 +43,7 @@ const YOSHIDA_W1 = 1 / (2 - CBRT2);
 const YOSHIDA_W0 = -CBRT2 / (2 - CBRT2);
 const YOSHIDA_C1 = 0.5 * YOSHIDA_W1;
 const YOSHIDA_C2 = 0.5 * (YOSHIDA_W1 + YOSHIDA_W0);
-const C_LIGHT_KMS = 299792.458;
+const FLOAT64_MAX_BODIES = 512;
 
 export interface DarkMatterHalo {
   x: number;
@@ -51,37 +63,25 @@ export interface DarkMatterHalo {
 }
 
 export const TRAIL_MAX_BODIES = 160;
+export const TRAIL_INITIAL_RING_LEN = 2048;
 export const TRAIL_LEN = 6144;
-export const TRAIL_TOTAL_SLOTS = TRAIL_MAX_BODIES * TRAIL_LEN;
+export const TRAIL_TOTAL_SLOTS = TRAIL_MAX_BODIES * TRAIL_INITIAL_RING_LEN;
 export const TRAIL_POOL_MAX_SLOTS = 3_276_800;
-export const TRAIL_MAX_RING_LEN = 327680;
+export const TRAIL_MAX_RING_LEN = 327_680;
 export const MAX_RENDER_TRAIL_SEGMENTS = 120_000;
 
 /**
- * Computes per-star trail ring length scaled adaptively up to 10x for long trail durations,
- * bounded by TRAIL_POOL_MAX_SLOTS across active tracked bodies.
+ * Maximum per-star ring capacity permitted by the global trail slot ceiling.
+ * Rings start compact (TRAIL_INITIAL_RING_LEN) and double on demand as
+ * fixed 1-vertex-per-step simulation history grows within Trail Duration.
  */
-export function computeTrailRingLen(
-  trackedCount: number,
-  trailDurationFrac = 1.0
-): number {
+export function computeMaxTrailRingLen(trackedCount: number): number {
   const t = Math.max(1, Math.min(TRAIL_MAX_BODIES, trackedCount));
-  const durBoost =
-    1 + 9 * clamp((trailDurationFrac - 0.04) / 0.56, 0, 1);
-  const baseRing = Math.min(
-    32768,
-    Math.max(TRAIL_LEN, Math.floor(TRAIL_TOTAL_SLOTS / t))
-  );
-  const desired = Math.round(baseRing * durBoost);
   const maxByPool = Math.max(
-    TRAIL_LEN,
+    TRAIL_INITIAL_RING_LEN,
     Math.floor(TRAIL_POOL_MAX_SLOTS / t)
   );
-  return Math.min(
-    TRAIL_MAX_RING_LEN,
-    maxByPool,
-    Math.max(TRAIL_LEN, desired)
-  );
+  return Math.min(TRAIL_MAX_RING_LEN, maxByPool);
 }
 
 const STELLAR_PALETTE: [number, number, number][] = [
@@ -105,6 +105,8 @@ export class GalaxySimulation {
   adaptiveTimestep = true;
   shortRangeP3M = true;
   relativisticGR = true;
+  highFidelity = false;
+  hiFiConfig: HighFidelityConfig = { ...DEFAULT_HIFI_CONFIG };
   corotatingFrame = false;
   mergersEnabled = false;
   mergeRadiusKpc = MERGE_RAD_MIN_KPC;
@@ -115,6 +117,14 @@ export class GalaxySimulation {
   private lastStepDt = 0;
   private initialEnergy = 0;
   private readonly subAccScratch = new Float32Array(3);
+  private readonly pnScratch: PostNewtonianPairOut = {
+    axI: 0,
+    ayI: 0,
+    azI: 0,
+    axJ: 0,
+    ayJ: 0,
+    azJ: 0,
+  };
   private readonly p3m = new ShortRangeP3M();
   private readonly mergerSolver = new MergerSolver();
   private pendingFlashes: MergerFlashEvent[] = [];
@@ -122,11 +132,17 @@ export class GalaxySimulation {
   private mergerStatsTick = 0;
   private readonly directMassiveIndices: number[] = [];
   private readonly savedMassiveMass: number[] = [];
-  private readonly pos64 = new Float64Array(128 * 3);
-  private readonly vel64 = new Float64Array(128 * 3);
-  private readonly acc64 = new Float64Array(128 * 3);
-  private readonly mass64 = new Float64Array(128);
+  private readonly pos64 = new Float64Array(FLOAT64_MAX_BODIES * 3);
+  private readonly vel64 = new Float64Array(FLOAT64_MAX_BODIES * 3);
+  private readonly acc64 = new Float64Array(FLOAT64_MAX_BODIES * 3);
+  private readonly accNewt64 = new Float64Array(FLOAT64_MAX_BODIES * 3);
+  private readonly velMid64 = new Float64Array(FLOAT64_MAX_BODIES * 3);
+  private readonly mass64 = new Float64Array(FLOAT64_MAX_BODIES);
   private float64Count = 0;
+
+  get float64Limit(): number {
+    return this.highFidelity ? FLOAT64_MAX_BODIES : 128;
+  }
 
   pos: Float32Array;
   vel: Float32Array;
@@ -150,28 +166,26 @@ export class GalaxySimulation {
     histogram: new Array(16).fill(0),
   };
   private readonly pm: ParticleMeshSolver;
+  private pm128: ParticleMeshSolver | null = null;
+  private pm128BoxRadius = -1;
+  private pm128BoxG = -1;
   private radiiScratch: Float32Array;
-  private emitListScratch = new Int32Array(MAX_RENDER_TRAIL_SEGMENTS + 512);
   private initialFlatness = 0.5;
 
   private trailPos = new Float32Array(TRAIL_TOTAL_SLOTS * 3);
-  private trailTimes = new Float64Array(32768);
-  private trailIsBonus = new Uint8Array(32768);
+  private trailTimes = new Float64Array(TRAIL_INITIAL_RING_LEN);
   private readonly trailIndices = new Uint32Array(TRAIL_MAX_BODIES);
   private readonly trailBodySpawnTime = new Float64Array(TRAIL_MAX_BODIES);
   private trailTrackedCount = 0;
-  private trailRingLen = TRAIL_LEN;
+  private trailRingLen = TRAIL_INITIAL_RING_LEN;
   private customTrailCursor = 0;
   private trailHead = 0;
   private trailSamples = 0;
-  private lastTrailSampleTime = 0;
-  private trackedTurnAccum = 0;
-  private bonusSamplesInRing = 0;
   private trailDurationFrac = 0.035;
   private trailDurationPhys = 0;
 
   selectedBodyIdx: number | null = null;
-  private selectedTrailPos = new Float32Array(32768 * 3);
+  private selectedTrailPos = new Float32Array(TRAIL_INITIAL_RING_LEN * 3);
   private selectedFollowSince = -1e9;
 
   constructor(config: SimConfig) {
@@ -262,9 +276,6 @@ export class GalaxySimulation {
     this.float64Count = 0;
     this.trailHead = 0;
     this.trailSamples = 0;
-    this.lastTrailSampleTime = 0;
-    this.trackedTurnAccum = 0;
-    this.bonusSamplesInRing = 0;
     this.customTrailCursor = 0;
     this.trailBodySpawnTime.fill(-1e9);
     this.selectedBodyIdx = null;
@@ -273,9 +284,9 @@ export class GalaxySimulation {
     // Select up to TRAIL_MAX_BODIES evenly strided representative tracers
     const tracked = Math.min(this.count, TRAIL_MAX_BODIES);
     this.trailTrackedCount = tracked;
-    const nextRingLen = computeTrailRingLen(tracked, this.trailDurationFrac);
-    this.ensureTrailStorage(tracked, nextRingLen);
-    this.trailRingLen = nextRingLen;
+    const initRingLen = TRAIL_INITIAL_RING_LEN;
+    this.ensureTrailStorage(tracked, initRingLen);
+    this.trailRingLen = initRingLen;
     this.trailDurationPhys =
       this.trailDurationFrac * this.regime.maxTrailDuration;
     if (this.count <= TRAIL_MAX_BODIES) {
@@ -307,7 +318,7 @@ export class GalaxySimulation {
     this.massSummary = computeMassSummary(this.mass.subarray(0, this.count));
     this.rebuildMassRenderCaches();
 
-    if (this.regime.solverMode === 'direct' && this.count <= 128) {
+    if (this.regime.solverMode === 'direct' && this.count <= this.float64Limit) {
       this.resetFloat64FromCurrent();
       this.computeDirectGravity64();
       this.flushFromFloat64();
@@ -377,7 +388,7 @@ export class GalaxySimulation {
 
   private resetFloat64FromCurrent(): void {
     const n = this.count;
-    if (n > 128) {
+    if (n > this.float64Limit) {
       this.float64Count = 0;
       return;
     }
@@ -394,7 +405,7 @@ export class GalaxySimulation {
 
   private syncExternalEditsToFloat64(): void {
     const n = this.count;
-    if (n > 128) {
+    if (n > this.float64Limit) {
       this.float64Count = 0;
       return;
     }
@@ -527,30 +538,11 @@ export class GalaxySimulation {
     }
 
     // Assign a clean trail slot with spawn timestamp to avoid stray teleport lines
-    let b: number;
-    if (this.trailTrackedCount < TRAIL_MAX_BODIES) {
-      b = this.trailTrackedCount++;
-      const nextRingLen = computeTrailRingLen(
-        this.trailTrackedCount,
-        this.trailDurationFrac
-      );
-      if (
-        nextRingLen < this.trailRingLen ||
-        this.trailTrackedCount * this.trailRingLen * 3 > this.trailPos.length
-      ) {
-        this.compactTrailRingLen(nextRingLen, this.trailTrackedCount - 1);
-      }
-    } else {
-      b = TRAIL_MAX_BODIES - 32 + (this.customTrailCursor++ % 32);
-    }
-    this.trailIndices[b] = idx;
-    this.trailBodySpawnTime[b] = this.timeValue;
-    this.recordTrailSample();
-    this.lastTrailSampleTime = this.timeValue;
-    this.trackedTurnAccum = 0;
+    this.allocateTrailSlot(idx);
+    this.recordTrailSample(this.trailDurationPhys);
 
     this.float64Count = 0;
-    if (this.regime.solverMode === 'direct' && this.count <= 128) {
+    if (this.regime.solverMode === 'direct' && this.count <= this.float64Limit) {
       this.resetFloat64FromCurrent();
       this.computeDirectGravity64();
       this.flushFromFloat64();
@@ -632,18 +624,12 @@ export class GalaxySimulation {
       this.config.starCount += Math.max(k, Math.round(starsPerBody * totalMassMultiplier));
     }
 
-    // Track cluster leader + a few members in trails
-    const trackSlot =
-      this.trailTrackedCount < TRAIL_MAX_BODIES
-        ? this.trailTrackedCount++
-        : TRAIL_MAX_BODIES - 32 + (this.customTrailCursor++ % 32);
-    this.trailIndices[trackSlot] = leaderIdx;
-    this.trailBodySpawnTime[trackSlot] = this.timeValue;
-    this.recordTrailSample();
-    this.lastTrailSampleTime = this.timeValue;
+    // Track cluster leader in trails
+    this.allocateTrailSlot(leaderIdx);
+    this.recordTrailSample(this.trailDurationPhys);
 
     this.float64Count = 0;
-    if (this.regime.solverMode === 'direct' && this.count <= 128) {
+    if (this.regime.solverMode === 'direct' && this.count <= this.float64Limit) {
       this.resetFloat64FromCurrent();
       this.computeDirectGravity64();
       this.flushFromFloat64();
@@ -700,34 +686,91 @@ export class GalaxySimulation {
     return integratePreviewArc([x, y, z], [vx, vy, vz], evalAcc, stepDt, steps);
   }
 
+  private getActivePM(): ParticleMeshSolver {
+    if (this.highFidelity && this.hiFiConfig.pmGridResolution === 128) {
+      if (!this.pm128) {
+        this.pm128 = new ParticleMeshSolver(
+          128,
+          128,
+          64,
+          this.regime.radiusPhys,
+          this.regime.G
+        );
+        this.pm128BoxRadius = this.regime.radiusPhys;
+        this.pm128BoxG = this.regime.G;
+      } else if (
+        this.pm128BoxRadius !== this.regime.radiusPhys ||
+        this.pm128BoxG !== this.regime.G
+      ) {
+        this.pm128.configureBox(this.regime.radiusPhys, this.regime.G);
+        this.pm128BoxRadius = this.regime.radiusPhys;
+        this.pm128BoxG = this.regime.G;
+      }
+      return this.pm128;
+    }
+    return this.pm;
+  }
+
+  private getSofteningScale(): number {
+    return this.highFidelity
+      ? clamp(this.hiFiConfig.softeningScale, 0.1, 5.0)
+      : 1.0;
+  }
+
   private getDirectSofteningSq(): number {
-    const epsFrac =
-      this.regime.effectiveBodies <= 10
+    const epsFrac = isRelativisticBHRegime(this.config.morphology)
+      ? 1e-4
+      : this.regime.effectiveBodies <= 10
         ? 1e-5
         : this.regime.kind === 'stellar'
           ? 0.015
           : 0.035;
-    const eps = epsFrac * this.regime.radiusPhys;
+    const eps = epsFrac * this.regime.radiusPhys * this.getSofteningScale();
     return eps * eps;
   }
 
+  private getEffectiveCPhys(): number {
+    const cScale = this.highFidelity
+      ? clamp(this.hiFiConfig.speedOfLightScale, 0.001, 1.0)
+      : 1.0;
+    return (C_LIGHT_KMS * cScale) / Math.max(1e-9, this.regime.velToKmS);
+  }
+
   private getInvC2(): number {
-    const cPhys = C_LIGHT_KMS / Math.max(1e-9, this.regime.velToKmS);
+    const cPhys = this.getEffectiveCPhys();
     return 1 / (cPhys * cPhys);
   }
 
-  private computeDirectGravity64(): void {
+  private clampRelativisticVelocities(
+    vel: Float32Array | Float64Array,
+    n: number
+  ): void {
+    if (!this.highFidelity || !this.relativisticGR) return;
+    const cMax = 0.995 * this.getEffectiveCPhys();
+    const cMax2 = cMax * cMax;
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const vx = vel[i3];
+      const vy = vel[i3 + 1];
+      const vz = vel[i3 + 2];
+      const v2 = vx * vx + vy * vy + vz * vz;
+      if (v2 > cMax2) {
+        const sc = cMax / Math.sqrt(v2);
+        vel[i3] = vx * sc;
+        vel[i3 + 1] = vy * sc;
+        vel[i3 + 2] = vz * sc;
+      }
+    }
+  }
+
+  private computeDirectNewtonian64(): void {
     const n = this.count;
     const pos = this.pos64;
-    const vel = this.vel64;
     const mass = this.mass64;
-    const acc = this.acc64;
+    const acc = this.accNewt64;
     const rho = this.rho;
-    const type = this.type;
     const G = this.regime.G;
     const eps2 = this.getDirectSofteningSq();
-    const useGR = this.relativisticGR;
-    const invC2 = useGR ? this.getInvC2() : 0;
 
     for (let i = 0; i < n * 3; i++) acc[i] = 0;
     for (let i = 0; i < n; i++) rho[i] = 0;
@@ -737,15 +780,10 @@ export class GalaxySimulation {
       const xi = pos[i3];
       const yi = pos[i3 + 1];
       const zi = pos[i3 + 2];
-      const vxi = vel[i3];
-      const vyi = vel[i3 + 1];
-      const vzi = vel[i3 + 2];
       const mi = mass[i];
-      const isBHi = type[i] === 3;
 
       for (let j = i + 1; j < n; j++) {
         const j3 = j * 3;
-        // Vector from i to j
         const dx = pos[j3] - xi;
         const dy = pos[j3 + 1] - yi;
         const dz = pos[j3 + 2] - zi;
@@ -770,82 +808,121 @@ export class GalaxySimulation {
         const prox = 1 / r2;
         rho[i] += mj * prox;
         rho[j] += mi * prox;
-
-        if (useGR && (n <= 64 || isBHi || type[j] === 3)) {
-          const vxj = vel[j3];
-          const vyj = vel[j3 + 1];
-          const vzj = vel[j3 + 2];
-          const vi2 = vxi * vxi + vyi * vyi + vzi * vzi;
-          const vj2 = vxj * vxj + vyj * vyj + vzj * vzj;
-          const vivj = vxi * vxj + vyi * vyj + vzi * vzj;
-          const dvx = vxi - vxj;
-          const dvy = vyi - vyj;
-          const dvz = vzi - vzj;
-          // rx = x_i - x_j = -dx
-          const rx = -dx;
-          const ry = -dy;
-          const rz = -dz;
-
-          // 1PN EIH correction on i from j
-          const rDotVj = (rx * vxj + ry * vyj + rz * vzj) / r;
-          const radI =
-            (4 * G * mj + 5 * G * mi) / r -
-            vi2 -
-            2 * vj2 +
-            4 * vivj +
-            1.5 * rDotVj * rDotVj;
-          const velI =
-            rx * (4 * vxi - 3 * vxj) +
-            ry * (4 * vyi - 3 * vyj) +
-            rz * (4 * vzi - 3 * vzj);
-          const facI = mj * invR3 * invC2;
-          let grIx = facI * (radI * rx + velI * dvx);
-          let grIy = facI * (radI * ry + velI * dvy);
-          let grIz = facI * (radI * rz + velI * dvz);
-          const grIMag2 = grIx * grIx + grIy * grIy + grIz * grIz;
-          const maxGrI = 0.35 * ((G * mj) / r2);
-          if (grIMag2 > maxGrI * maxGrI) {
-            const sc = maxGrI / Math.sqrt(grIMag2);
-            grIx *= sc;
-            grIy *= sc;
-            grIz *= sc;
-          }
-          acc[i3] += grIx;
-          acc[i3 + 1] += grIy;
-          acc[i3 + 2] += grIz;
-
-          // Symmetric 1PN EIH correction on j from i (x_j - x_i = +dx, v_j - v_i = -dv)
-          const rDotVi = (dx * vxi + dy * vyi + dz * vzi) / r;
-          const radJ =
-            (4 * G * mi + 5 * G * mj) / r -
-            vj2 -
-            2 * vi2 +
-            4 * vivj +
-            1.5 * rDotVi * rDotVi;
-          const velJ =
-            dx * (4 * vxj - 3 * vxi) +
-            dy * (4 * vyj - 3 * vyi) +
-            dz * (4 * vzj - 3 * vzi);
-          const facJ = mi * invR3 * invC2;
-          let grJx = facJ * (radJ * dx - velJ * dvx);
-          let grJy = facJ * (radJ * dy - velJ * dvy);
-          let grJz = facJ * (radJ * dz - velJ * dvz);
-          const grJMag2 = grJx * grJx + grJy * grJy + grJz * grJz;
-          const maxGrJ = 0.35 * ((G * mi) / r2);
-          if (grJMag2 > maxGrJ * maxGrJ) {
-            const sc = maxGrJ / Math.sqrt(grJMag2);
-            grJx *= sc;
-            grJy *= sc;
-            grJz *= sc;
-          }
-          acc[j3] += grJx;
-          acc[j3 + 1] += grJy;
-          acc[j3 + 2] += grJz;
-        }
       }
     }
 
     this.applyHaloForces(pos, mass, acc, n);
+  }
+
+  private evalPostNewtonian64(vel: Float64Array, outAcc: Float64Array): void {
+    const n = this.count;
+    const n3 = n * 3;
+    const accNewt = this.accNewt64;
+    for (let i = 0; i < n3; i++) outAcc[i] = accNewt[i];
+    if (!this.relativisticGR) return;
+
+    const pos = this.pos64;
+    const mass = this.mass64;
+    const type = this.type;
+    const G = this.regime.G;
+    const eps2 = this.getDirectSofteningSq();
+    const include25PN = this.highFidelity && this.hiFiConfig.gr25PN;
+    const bhSpin = this.highFidelity ? clamp(this.hiFiConfig.bhSpin, 0, 0.998) : 0;
+    const grAllLimit = this.highFidelity ? 256 : 64;
+    const invC2 = this.getInvC2();
+    const pn = this.pnScratch;
+
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const xi = pos[i3];
+      const yi = pos[i3 + 1];
+      const zi = pos[i3 + 2];
+      const vxi = vel[i3];
+      const vyi = vel[i3 + 1];
+      const vzi = vel[i3 + 2];
+      const mi = mass[i];
+      const isBHi = type[i] === 3;
+
+      for (let j = i + 1; j < n; j++) {
+        const isBHj = type[j] === 3;
+        if (!(n <= grAllLimit || isBHi || isBHj)) continue;
+        const j3 = j * 3;
+        const dx = pos[j3] - xi;
+        const dy = pos[j3 + 1] - yi;
+        const dz = pos[j3 + 2] - zi;
+        const r2 = dx * dx + dy * dy + dz * dz + eps2;
+        const r = Math.sqrt(r2);
+        const invR3 = G / (r2 * r);
+        computePostNewtonianPairAccel(
+          dx,
+          dy,
+          dz,
+          r2,
+          r,
+          invR3,
+          vxi,
+          vyi,
+          vzi,
+          vel[j3],
+          vel[j3 + 1],
+          vel[j3 + 2],
+          mi,
+          mass[j],
+          G,
+          invC2,
+          include25PN,
+          pn,
+          bhSpin,
+          isBHi,
+          isBHj
+        );
+        outAcc[i3] += pn.axI;
+        outAcc[i3 + 1] += pn.ayI;
+        outAcc[i3 + 2] += pn.azI;
+        outAcc[j3] += pn.axJ;
+        outAcc[j3 + 1] += pn.ayJ;
+        outAcc[j3 + 2] += pn.azJ;
+      }
+    }
+  }
+
+  private computeDirectGravity64(): void {
+    this.computeDirectNewtonian64();
+    this.evalPostNewtonian64(this.vel64, this.acc64);
+  }
+
+  /**
+   * Time-reversible velocity kick for Yoshida-4.
+   * When General Relativity (velocity-dependent 1PN/2.5PN) is active, solves the
+   * implicit-midpoint kick v_new = v + kDt * a(q, 0.5*(v + v_new)) via fixed-point
+   * iteration while reusing the already-computed Newtonian acceleration accNewt64.
+   */
+  private implicitKick64(kDt: number, n: number): void {
+    const n3 = n * 3;
+    const v64 = this.vel64;
+    if (!this.relativisticGR) {
+      const aN = this.accNewt64;
+      for (let i = 0; i < n3; i++) {
+        v64[i] += kDt * aN[i];
+      }
+      return;
+    }
+
+    const a64 = this.acc64;
+    const vMid = this.velMid64;
+    const halfK = 0.5 * kDt;
+    const iters = this.highFidelity ? 3 : 2;
+
+    this.evalPostNewtonian64(v64, a64);
+    for (let iter = 0; iter < iters; iter++) {
+      for (let i = 0; i < n3; i++) {
+        vMid[i] = v64[i] + halfK * a64[i];
+      }
+      this.evalPostNewtonian64(vMid, a64);
+    }
+    for (let i = 0; i < n3; i++) {
+      v64[i] += kDt * a64[i];
+    }
   }
 
   private computeDirectGravity(): void {
@@ -859,7 +936,10 @@ export class GalaxySimulation {
     const gConst = this.regime.G;
     const eps2 = this.getDirectSofteningSq();
     const useGR = this.relativisticGR;
+    const include25PN = this.highFidelity && this.hiFiConfig.gr25PN;
+    const bhSpin = this.highFidelity ? clamp(this.hiFiConfig.bhSpin, 0, 0.998) : 0;
     const invC2 = useGR ? this.getInvC2() : 0;
+    const pn = this.pnScratch;
 
     acc.fill(0);
     rho.fill(0);
@@ -899,76 +979,37 @@ export class GalaxySimulation {
         rho[i] += mj * prox;
         rho[j] += mi * prox;
 
-        if (useGR && (isBHi || type[j] === 3)) {
-          const vxi = vel[i3];
-          const vyi = vel[i3 + 1];
-          const vzi = vel[i3 + 2];
-          const vxj = vel[j3];
-          const vyj = vel[j3 + 1];
-          const vzj = vel[j3 + 2];
-          const dvx = vxi - vxj;
-          const dvy = vyi - vyj;
-          const dvz = vzi - vzj;
-          const vi2 = vxi * vxi + vyi * vyi + vzi * vzi;
-          const vj2 = vxj * vxj + vyj * vyj + vzj * vzj;
-          const vivj = vxi * vxj + vyi * vyj + vzi * vzj;
-          const rx = -dx;
-          const ry = -dy;
-          const rz = -dz;
-
-          const rDotVj = (rx * vxj + ry * vyj + rz * vzj) / r;
-          const radI =
-            (4 * gConst * mj + 5 * gConst * mi) / r -
-            vi2 -
-            2 * vj2 +
-            4 * vivj +
-            1.5 * rDotVj * rDotVj;
-          const velI =
-            rx * (4 * vxi - 3 * vxj) +
-            ry * (4 * vyi - 3 * vyj) +
-            rz * (4 * vzi - 3 * vzj);
-          const facI = mj * invR3 * invC2;
-          let grIx = facI * (radI * rx + velI * dvx);
-          let grIy = facI * (radI * ry + velI * dvy);
-          let grIz = facI * (radI * rz + velI * dvz);
-          const grIMag2 = grIx * grIx + grIy * grIy + grIz * grIz;
-          const maxGrI = 0.35 * ((gConst * mj) / r2);
-          if (grIMag2 > maxGrI * maxGrI) {
-            const sc = maxGrI / Math.sqrt(grIMag2);
-            grIx *= sc;
-            grIy *= sc;
-            grIz *= sc;
-          }
-          acc[i3] += grIx;
-          acc[i3 + 1] += grIy;
-          acc[i3 + 2] += grIz;
-
-          const rDotVi = (dx * vxi + dy * vyi + dz * vzi) / r;
-          const radJ =
-            (4 * gConst * mi + 5 * gConst * mj) / r -
-            vj2 -
-            2 * vi2 +
-            4 * vivj +
-            1.5 * rDotVi * rDotVi;
-          const velJ =
-            dx * (4 * vxj - 3 * vxi) +
-            dy * (4 * vyj - 3 * vyi) +
-            dz * (4 * vzj - 3 * vzi);
-          const facJ = mi * invR3 * invC2;
-          let grJx = facJ * (radJ * dx - velJ * dvx);
-          let grJy = facJ * (radJ * dy - velJ * dvy);
-          let grJz = facJ * (radJ * dz - velJ * dvz);
-          const grJMag2 = grJx * grJx + grJy * grJy + grJz * grJz;
-          const maxGrJ = 0.35 * ((gConst * mi) / r2);
-          if (grJMag2 > maxGrJ * maxGrJ) {
-            const sc = maxGrJ / Math.sqrt(grJMag2);
-            grJx *= sc;
-            grJy *= sc;
-            grJz *= sc;
-          }
-          acc[j3] += grJx;
-          acc[j3 + 1] += grJy;
-          acc[j3 + 2] += grJz;
+        const isBHj = type[j] === 3;
+        if (useGR && (isBHi || isBHj)) {
+          computePostNewtonianPairAccel(
+            dx,
+            dy,
+            dz,
+            r2,
+            r,
+            invR3,
+            vel[i3],
+            vel[i3 + 1],
+            vel[i3 + 2],
+            vel[j3],
+            vel[j3 + 1],
+            vel[j3 + 2],
+            mi,
+            mj,
+            gConst,
+            invC2,
+            include25PN,
+            pn,
+            bhSpin,
+            isBHi,
+            isBHj
+          );
+          acc[i3] += pn.axI;
+          acc[i3 + 1] += pn.ayI;
+          acc[i3 + 2] += pn.azI;
+          acc[j3] += pn.axJ;
+          acc[j3 + 1] += pn.ayJ;
+          acc[j3 + 2] += pn.azJ;
         }
       }
     }
@@ -1107,17 +1148,46 @@ export class GalaxySimulation {
       this.mass[k] = 0;
     }
 
-    this.pm.computeAccelerations(
+    const activePm = this.getActivePM();
+    const useIsolated = this.highFidelity && this.hiFiConfig.isolatedFFT;
+    const softMult = this.getSofteningScale();
+
+    activePm.computeAccelerations(
       this.pos,
       this.mass,
       n,
       this.acc,
       this.rho,
-      Math.max(1e-12, this.totalBaryonMass - excludedMass)
+      Math.max(1e-12, this.totalBaryonMass - excludedMass),
+      useIsolated
     );
 
+    // High-Fidelity ISM hydrodynamic gas pressure (-c_s^2 * grad ln(rho)) for Jeans support
+    if (
+      this.highFidelity &&
+      this.hiFiConfig.ismGasPressure &&
+      this.hiFiConfig.ismSoundSpeedFrac > 1e-4 &&
+      this.regime.coolingWeight > 0 &&
+      this.config.gasCooling > 0.001
+    ) {
+      const vChar = this.regime.radiusPhys / Math.max(1e-6, this.regime.tDyn);
+      const cs = clamp(this.hiFiConfig.ismSoundSpeedFrac, 0, 0.25) * vChar;
+      activePm.applyGasPressure(
+        this.pos,
+        this.type,
+        this.acc,
+        n,
+        cs * cs,
+        this.refRho
+      );
+    }
+
     // Run P3M while massive/BH bodies have mass=0 so they are not double-counted
-    if (this.shortRangeP3M && n > 1000 && n <= 25000) {
+    const p3mMaxN = this.highFidelity ? 100000 : 25000;
+    const p3mCap = this.highFidelity
+      ? clamp(Math.round(this.hiFiConfig.p3mNeighborCap), 16, 256)
+      : 48;
+    if (this.shortRangeP3M && n > 1000 && n <= p3mMaxN) {
       this.p3m.applyCorrection(
         this.pos,
         this.mass,
@@ -1125,11 +1195,14 @@ export class GalaxySimulation {
         n,
         this.regime.radiusPhys,
         this.regime.G,
-        isCentralPM
+        isCentralPM,
+        p3mCap,
+        softMult,
+        activePm.nx
       );
     }
 
-    // Restore massive/BH body masses and apply exact symmetric pairwise gravity (+ 1PN GR for BHs)
+    // Restore massive/BH body masses and apply exact symmetric pairwise gravity (+ 1PN/1.5PN/2.5PN GR for BHs)
     for (let mIdx = 0; mIdx < massiveList.length; mIdx++) {
       this.mass[massiveList[mIdx]] = saved[mIdx];
     }
@@ -1143,7 +1216,10 @@ export class GalaxySimulation {
       const mass = this.mass;
       const type = this.type;
       const useGR = this.relativisticGR;
+      const include25PN = this.highFidelity && this.hiFiConfig.gr25PN;
+      const bhSpin = this.highFidelity ? clamp(this.hiFiConfig.bhSpin, 0, 0.998) : 0;
       const invC2 = useGR ? this.getInvC2() : 0;
+      const pn = this.pnScratch;
 
       for (let mIdx = 0; mIdx < massiveList.length; mIdx++) {
         const k = massiveList[mIdx];
@@ -1164,7 +1240,7 @@ export class GalaxySimulation {
         const vzk = vel[k3 + 2];
         const mk = mass[k];
         const isBH = type[k] === 3;
-        const eps = (isBH ? 0.005 : 0.03) * R;
+        const eps = (isBH ? 0.005 : 0.03) * R * softMult;
         const eps2 = eps * eps;
         let akx = 0;
         let aky = 0;
@@ -1199,34 +1275,37 @@ export class GalaxySimulation {
           aky -= mi * dy * invR3;
           akz -= mi * dz * invR3;
 
-          if (useGR && isBH) {
-            const vxi = vel[i3];
-            const vyi = vel[i3 + 1];
-            const vzi = vel[i3 + 2];
-            const rx = -dx; // x_i - x_k
-            const ry = -dy;
-            const rz = -dz;
-            const dvx = vxi - vxk;
-            const dvy = vyi - vyk;
-            const dvz = vzi - vzk;
-            const v2 = dvx * dvx + dvy * dvy + dvz * dvz;
-            const rDotV = rx * dvx + ry * dvy + rz * dvz;
-            const fac = mk * invR3 * invC2;
-            const rad = (4 * G * mk) / r - v2;
-            let grx = fac * (rad * rx + 4 * rDotV * dvx);
-            let gry = fac * (rad * ry + 4 * rDotV * dvy);
-            let grz = fac * (rad * rz + 4 * rDotV * dvz);
-            const gMag2 = grx * grx + gry * gry + grz * grz;
-            const maxG = 0.35 * ((G * mk) / r2);
-            if (gMag2 > maxG * maxG) {
-              const sc = maxG / Math.sqrt(gMag2);
-              grx *= sc;
-              gry *= sc;
-              grz *= sc;
-            }
-            acc[i3] += grx;
-            acc[i3 + 1] += gry;
-            acc[i3 + 2] += grz;
+          const isBHi = type[i] === 3;
+          if (useGR && (isBH || isBHi)) {
+            computePostNewtonianPairAccel(
+              dx,
+              dy,
+              dz,
+              r2,
+              r,
+              invR3,
+              vel[i3],
+              vel[i3 + 1],
+              vel[i3 + 2],
+              vxk,
+              vyk,
+              vzk,
+              mi,
+              mk,
+              G,
+              invC2,
+              include25PN,
+              pn,
+              bhSpin,
+              isBHi,
+              isBH
+            );
+            acc[i3] += pn.axI;
+            acc[i3 + 1] += pn.ayI;
+            acc[i3 + 2] += pn.azI;
+            akx += pn.axJ;
+            aky += pn.ayJ;
+            akz += pn.azJ;
           }
         }
 
@@ -1243,13 +1322,33 @@ export class GalaxySimulation {
     this.trailDurationFrac = clamp(frac, 0.0002, 1.0);
     this.trailDurationPhys =
       this.trailDurationFrac * this.regime.maxTrailDuration;
-    const targetRingLen = computeTrailRingLen(
-      this.trailTrackedCount,
-      this.trailDurationFrac
-    );
-    if (targetRingLen !== this.trailRingLen) {
-      this.compactTrailRingLen(targetRingLen, this.trailTrackedCount);
+  }
+
+  getTrailRingLen(): number {
+    return this.trailRingLen;
+  }
+
+  getTrailSampleCount(): number {
+    return this.trailSamples;
+  }
+
+  private allocateTrailSlot(bodyIdx: number): number {
+    let b: number;
+    if (this.trailTrackedCount < TRAIL_MAX_BODIES) {
+      const prevTracked = this.trailTrackedCount;
+      b = this.trailTrackedCount++;
+      const maxRingLen = computeMaxTrailRingLen(this.trailTrackedCount);
+      if (this.trailRingLen > maxRingLen) {
+        this.resizeTrailRingLen(maxRingLen, prevTracked);
+      } else {
+        this.ensureTrailStorage(this.trailTrackedCount, this.trailRingLen);
+      }
+    } else {
+      b = TRAIL_MAX_BODIES - 32 + (this.customTrailCursor++ % 32);
     }
+    this.trailIndices[b] = bodyIdx;
+    this.trailBodySpawnTime[b] = this.timeValue;
+    return b;
   }
 
   private ensureTrailStorage(tracked: number, ringLen: number): void {
@@ -1264,18 +1363,15 @@ export class GalaxySimulation {
       nextTimes.set(this.trailTimes);
       this.trailTimes = nextTimes;
 
-      const nextBonus = new Uint8Array(ringLen);
-      nextBonus.set(this.trailIsBonus);
-      this.trailIsBonus = nextBonus;
-
       const nextSel = new Float32Array(ringLen * 3);
       nextSel.set(this.selectedTrailPos);
       this.selectedTrailPos = nextSel;
     }
   }
 
-  private compactTrailRingLen(newRingLen: number, existingTracked: number): void {
+  private resizeTrailRingLen(newRingLen: number, existingTracked: number): void {
     const oldRingLen = this.trailRingLen;
+    if (newRingLen === oldRingLen) return;
     const keepSamples = Math.min(this.trailSamples, newRingLen);
     const oldestSlot =
       (this.trailHead - keepSamples + oldRingLen) % oldRingLen;
@@ -1284,17 +1380,12 @@ export class GalaxySimulation {
     this.ensureTrailStorage(trackedSlots, newRingLen);
 
     const nextTimes = new Float64Array(keepSamples);
-    const nextBonus = new Uint8Array(keepSamples);
     const nextSel = new Float32Array(keepSamples * 3);
     const scratchBody = new Float32Array(keepSamples * 3);
-    let nextBonusCount = 0;
 
     for (let s = 0; s < keepSamples; s++) {
       const idx = (oldestSlot + s) % oldRingLen;
       nextTimes[s] = this.trailTimes[idx];
-      const bFlag = this.trailIsBonus[idx];
-      nextBonus[s] = bFlag;
-      nextBonusCount += bFlag;
       nextSel[s * 3] = this.selectedTrailPos[idx * 3];
       nextSel[s * 3 + 1] = this.selectedTrailPos[idx * 3 + 1];
       nextSel[s * 3 + 2] = this.selectedTrailPos[idx * 3 + 2];
@@ -1325,22 +1416,36 @@ export class GalaxySimulation {
     }
 
     this.trailTimes.set(nextTimes, 0);
-    this.trailIsBonus.set(nextBonus, 0);
     this.selectedTrailPos.set(nextSel, 0);
     this.trailRingLen = newRingLen;
     this.trailSamples = keepSamples;
     this.trailHead = keepSamples % newRingLen;
-    this.bonusSamplesInRing = nextBonusCount;
   }
 
-  private recordTrailSample(isBonus = false): void {
+  /**
+   * Records strictly 1 trail vertex per tracked body on every simulation step.
+   * If the ring is full and its oldest stored vertex is still within `activeTrailDur`,
+   * the ring capacity automatically doubles (up to computeMaxTrailRingLen) instead of
+   * skipping steps, resampling, or dropping unexpired history.
+   */
+  private recordTrailSample(activeTrailDur = this.trailDurationPhys): void {
     const tracked = this.trailTrackedCount;
+    if (this.trailSamples === this.trailRingLen && tracked > 0) {
+      const oldestTime = this.trailTimes[this.trailHead];
+      const oldestAge = this.timeValue - oldestTime;
+      const maxRingLen = computeMaxTrailRingLen(tracked);
+      if (
+        activeTrailDur > 0 &&
+        oldestAge < activeTrailDur &&
+        this.trailRingLen < maxRingLen
+      ) {
+        const nextRingLen = Math.min(maxRingLen, this.trailRingLen * 2);
+        this.resizeTrailRingLen(nextRingLen, tracked);
+      }
+    }
+
     const ringLen = this.trailRingLen;
     const head = this.trailHead;
-
-    if (this.trailSamples === ringLen) {
-      this.bonusSamplesInRing -= this.trailIsBonus[head];
-    }
 
     for (let b = 0; b < tracked; b++) {
       const i3 = this.trailIndices[b] * 3;
@@ -1361,36 +1466,10 @@ export class GalaxySimulation {
       this.selectedTrailPos[d3 + 2] = this.pos[s3 + 2];
     }
     this.trailTimes[head] = this.timeValue;
-    const bonusFlag = isBonus ? 1 : 0;
-    this.trailIsBonus[head] = bonusFlag;
-    this.bonusSamplesInRing += bonusFlag;
 
     this.trailHead = (head + 1) % ringLen;
     if (this.trailSamples < ringLen) {
       this.trailSamples++;
-    }
-  }
-
-  private maybeRecordTrailSample(stepTurn: number, activeTrailDur: number): void {
-    const ringLen = this.trailRingLen;
-    const elapsed = this.timeValue - this.lastTrailSampleTime;
-    this.trackedTurnAccum += stepTurn;
-
-    const normalInterval =
-      activeTrailDur > 0 ? activeTrailDur / (ringLen * 0.85) : 0;
-    const normalDue = this.trailSamples === 0 || elapsed >= normalInterval;
-    const bonusCap = Math.floor(ringLen * 0.15);
-    const curveDue =
-      !normalDue &&
-      this.adaptiveTimestep &&
-      this.trackedTurnAccum >= 0.06 &&
-      elapsed >= normalInterval * 0.25 &&
-      this.bonusSamplesInRing < bonusCap;
-
-    if (normalDue || curveDue) {
-      this.recordTrailSample(curveDue);
-      this.lastTrailSampleTime = this.timeValue;
-      this.trackedTurnAccum = 0;
     }
   }
 
@@ -1424,9 +1503,7 @@ export class GalaxySimulation {
       this.selectedFollowSince = this.trailBodySpawnTime[trackedSlot];
     } else {
       this.selectedFollowSince = this.timeValue;
-      this.recordTrailSample();
-      this.lastTrailSampleTime = this.timeValue;
-      this.trackedTurnAccum = 0;
+      this.recordTrailSample(this.trailDurationPhys);
     }
   }
 
@@ -1540,9 +1617,10 @@ export class GalaxySimulation {
     isCentral: boolean,
     selfIdx = -1
   ): number {
-    const rho = this.pm.sampleForceAt(x, y, z, outAcc, pmBgMass);
+    const rho = this.getActivePM().sampleForceAt(x, y, z, outAcc, pmBgMass);
     const G = this.regime.G;
     const R = this.regime.radiusPhys;
+    const softMult = this.getSofteningScale();
 
     // Exact direct gravity from central-dominant body 0 & all Black Holes
     const massiveList = this.directMassiveIndices;
@@ -1554,7 +1632,7 @@ export class GalaxySimulation {
         const dx = this.pos[k3] - x;
         const dy = this.pos[k3 + 1] - y;
         const dz = this.pos[k3 + 2] - z;
-        const eps = (this.type[k] === 3 ? 0.005 : 0.03) * R;
+        const eps = (this.type[k] === 3 ? 0.005 : 0.03) * R * softMult;
         const r2 = dx * dx + dy * dy + dz * dz + eps * eps;
         const invR3 = (G * this.mass[k]) / (r2 * Math.sqrt(r2));
         outAcc[0] += dx * invR3;
@@ -1565,7 +1643,7 @@ export class GalaxySimulation {
       const dx = this.pos[0] - x;
       const dy = this.pos[1] - y;
       const dz = this.pos[2] - z;
-      const eps = 0.03 * R;
+      const eps = 0.03 * R * softMult;
       const r2 = dx * dx + dy * dy + dz * dz + eps * eps;
       const invR3 = (G * this.mass[0]) / (r2 * Math.sqrt(r2));
       outAcc[0] += dx * invR3;
@@ -1711,7 +1789,7 @@ export class GalaxySimulation {
     this.lastStepDt = dtPhys;
 
     if (this.regime.solverMode === 'direct') {
-      if (n <= 128) {
+      if (n <= this.float64Limit) {
         // High-precision Float64 4th-order Symplectic Yoshida-4 Integrator
         this.syncExternalEditsToFloat64();
         const p64 = this.pos64;
@@ -1737,9 +1815,19 @@ export class GalaxySimulation {
           }
         }
 
-        const maxSub = n <= 64 ? 64 : 24;
+        const maxSub =
+          n <= 64
+            ? this.highFidelity
+              ? 128
+              : 64
+            : this.highFidelity
+              ? 32
+              : 24;
+        const turnThresh = this.highFidelity
+          ? clamp(this.hiFiConfig.turningTolerance, 0.005, 0.12)
+          : 0.045;
         const subdivisions = this.adaptiveTimestep
-          ? clamp(Math.ceil(maxKappa / 0.045), 1, maxSub)
+          ? clamp(Math.ceil(maxKappa / turnThresh), 1, maxSub)
           : 1;
         this.lastAdaptiveFactor = subdivisions;
         const subDt = dtPhys / subdivisions;
@@ -1749,37 +1837,37 @@ export class GalaxySimulation {
         const d2 = YOSHIDA_W0 * subDt;
 
         for (let s = 0; s < subdivisions; s++) {
-          // Stage 1: Kick(c1) -> Drift(d1) -> Force
+          // Stage 1: Time-reversible Kick(c1) -> Drift(d1) -> Newtonian Force
+          this.implicitKick64(k1, n);
           for (let i = 0; i < n3; i++) {
-            v64[i] += k1 * a64[i];
             p64[i] += d1 * v64[i];
           }
           this.kickHalos(k1);
           this.driftHalos(d1);
-          this.computeDirectGravity64();
+          this.computeDirectNewtonian64();
 
-          // Stage 2: Kick(c2) -> Drift(d2) -> Force
+          // Stage 2: Time-reversible Kick(c2) -> Drift(d2) -> Newtonian Force
+          this.implicitKick64(k2, n);
           for (let i = 0; i < n3; i++) {
-            v64[i] += k2 * a64[i];
             p64[i] += d2 * v64[i];
           }
           this.kickHalos(k2);
           this.driftHalos(d2);
-          this.computeDirectGravity64();
+          this.computeDirectNewtonian64();
 
-          // Stage 3: Kick(c2) -> Drift(d1) -> Force -> Kick(c1)
+          // Stage 3: Time-reversible Kick(c2) -> Drift(d1) -> Newtonian Force -> Kick(c1)
+          this.implicitKick64(k2, n);
           for (let i = 0; i < n3; i++) {
-            v64[i] += k2 * a64[i];
             p64[i] += d1 * v64[i];
           }
           this.kickHalos(k2);
           this.driftHalos(d1);
-          this.computeDirectGravity64();
+          this.computeDirectNewtonian64();
 
-          for (let i = 0; i < n3; i++) {
-            v64[i] += k1 * a64[i];
-          }
+          this.implicitKick64(k1, n);
           this.kickHalos(k1);
+          this.clampRelativisticVelocities(v64, n);
+          this.evalPostNewtonian64(v64, a64);
 
           this.flushFromFloat64();
           if (this.regime.coolingWeight > 0 && this.config.gasCooling > 0.001) {
@@ -1789,23 +1877,7 @@ export class GalaxySimulation {
 
           this.timeValue += subDt;
           this.stepCounter++;
-
-          let stepTurn = 0;
-          for (let i = 0; i < this.trailTrackedCount; i++) {
-            const b3 = this.trailIndices[i] * 3;
-            const k = this.computeTurningParam(
-              v64[b3],
-              v64[b3 + 1],
-              v64[b3 + 2],
-              a64[b3],
-              a64[b3 + 1],
-              a64[b3 + 2],
-              subDt,
-              vFloorSq
-            );
-            if (k > stepTurn) stepTurn = k;
-          }
-          this.maybeRecordTrailSample(stepTurn, activeTrailDur);
+          this.recordTrailSample(activeTrailDur);
         }
         if (this.mergersEnabled && this.count > 1) {
           this.resolveMergers(dtPhys);
@@ -1831,9 +1903,12 @@ export class GalaxySimulation {
         }
       }
 
-      const maxSub = 8;
+      const maxSub = this.highFidelity ? 16 : 8;
+      const turnThresh = this.highFidelity
+        ? clamp(this.hiFiConfig.turningTolerance * 2.0, 0.01, 0.2)
+        : 0.08;
       const subdivisions = this.adaptiveTimestep
-        ? clamp(Math.ceil(maxKappa / 0.08), 1, maxSub)
+        ? clamp(Math.ceil(maxKappa / turnThresh), 1, maxSub)
         : 1;
       this.lastAdaptiveFactor = subdivisions;
       const subDt = dtPhys / subdivisions;
@@ -1853,27 +1928,12 @@ export class GalaxySimulation {
           vel[i] += halfSubDt * acc[i];
         }
         this.kickHalos(halfSubDt);
+        this.clampRelativisticVelocities(vel, n);
 
         this.applyCoolingAndStarburst(subDt);
         this.timeValue += subDt;
         this.stepCounter++;
-
-        let stepTurn = 0;
-        for (let i = 0; i < this.trailTrackedCount; i++) {
-          const b3 = this.trailIndices[i] * 3;
-          const k = this.computeTurningParam(
-            vel[b3],
-            vel[b3 + 1],
-            vel[b3 + 2],
-            acc[b3],
-            acc[b3 + 1],
-            acc[b3 + 2],
-            subDt,
-            vFloorSq
-          );
-          if (k > stepTurn) stepTurn = k;
-        }
-        this.maybeRecordTrailSample(stepTurn, activeTrailDur);
+        this.recordTrailSample(activeTrailDur);
       }
       return;
     }
@@ -1895,7 +1955,6 @@ export class GalaxySimulation {
     this.kickHalos(halfDt);
 
     let maxSub = 1;
-    let maxKappaTracked = 0;
     if (this.adaptiveTimestep) {
       const isCentral = this.config.massDistribution === 'central-dominant';
       let excludedMass = 0;
@@ -1926,12 +1985,13 @@ export class GalaxySimulation {
           dtPhys,
           vFloorSq
         );
-        if (kappa > maxKappaTracked && i < this.trailTrackedCount) {
-          maxKappaTracked = kappa;
-        }
 
-        if (kappa > 0.12) {
-          const k = clamp(Math.ceil(kappa / 0.12), 2, 8);
+        const pmTurnThresh = this.highFidelity
+          ? clamp(this.hiFiConfig.turningTolerance * 3.2, 0.02, 0.24)
+          : 0.12;
+        const pmMaxSub = this.highFidelity ? 12 : 8;
+        if (kappa > pmTurnThresh) {
+          const k = clamp(Math.ceil(kappa / pmTurnThresh), 2, pmMaxSub);
           if (k > maxSub) maxSub = k;
 
           // Roll back single particle to exact start-of-step (p0, v0)
@@ -1995,11 +2055,12 @@ export class GalaxySimulation {
     }
     this.lastAdaptiveFactor = maxSub;
 
+    this.clampRelativisticVelocities(vel, n);
     this.applyCoolingAndStarburst(dtPhys);
     this.timeValue += dtPhys;
     this.stepCounter++;
-    this.maybeRecordTrailSample(maxKappaTracked, activeTrailDur);
-    if (this.mergersEnabled && this.count > 1 && this.count <= 128) {
+    this.recordTrailSample(activeTrailDur);
+    if (this.mergersEnabled && this.count > 1 && this.count <= this.float64Limit) {
       this.resolveMergers(dtPhys);
     }
   }
@@ -2016,6 +2077,16 @@ export class GalaxySimulation {
       1e-9,
       mergeRadiusToPhys(this.mergeRadiusKpc, this.regime.lengthUnit)
     );
+    const bhHorizonFactor =
+      this.highFidelity && this.relativisticGR
+        ? 2 *
+          this.regime.G *
+          this.getInvC2() *
+          bhCaptureMultiplierOverRs(
+            this.hiFiConfig.bhCaptureMode,
+            this.hiFiConfig.bhSpin
+          )
+        : 0;
     const res = this.mergerSolver.resolve(
       this.pos,
       this.vel,
@@ -2030,7 +2101,8 @@ export class GalaxySimulation {
       this.regime.radiusPhys,
       rMerge,
       this.totalBaryonMass,
-      dtWindow ?? this.lastStepDt
+      dtWindow ?? this.lastStepDt,
+      bhHorizonFactor
     );
     if (!res) return 0;
 
@@ -2074,7 +2146,7 @@ export class GalaxySimulation {
     }
 
     this.float64Count = 0;
-    if (this.regime.solverMode === 'direct' && this.count <= 128) {
+    if (this.regime.solverMode === 'direct' && this.count <= this.float64Limit) {
       this.resetFloat64FromCurrent();
       this.computeDirectGravity64();
       this.flushFromFloat64();
@@ -2117,7 +2189,9 @@ export class GalaxySimulation {
   } {
     const n = this.count;
     const use64 =
-      this.regime.solverMode === 'direct' && n <= 128 && this.float64Count === n;
+      this.regime.solverMode === 'direct' &&
+      n <= this.float64Limit &&
+      this.float64Count === n;
     const pos: ArrayLike<number> = use64 ? this.pos64 : this.pos;
     const vel: ArrayLike<number> = use64 ? this.vel64 : this.vel;
     const mass: ArrayLike<number> = use64 ? this.mass64 : this.mass;
@@ -2249,6 +2323,41 @@ export class GalaxySimulation {
     return { ke, pe, totalEnergy, virialRatio, energyDriftPct };
   }
 
+  private findTrailStartIndex(trailDurationPhys: number): number {
+    const samples = this.trailSamples;
+    if (samples <= 1) return 0;
+    const ringLen = this.trailRingLen;
+    const oldestSlot = (this.trailHead - samples + ringLen) % ringLen;
+    const cutoffTime = this.timeValue - trailDurationPhys;
+    let lo = 0;
+    let hi = samples - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const idx1 = (oldestSlot + mid + 1) % ringLen;
+      if (this.trailTimes[idx1] <= cutoffTime) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  /**
+   * Exact upper bound on Float32 elements required by `packTrailBuffer` so callers can
+   * grow the output vertex buffer dynamically with zero vertex resampling or decimation.
+   */
+  getRequiredTrailFloats(trailDurationPhys: number, enabled: boolean): number {
+    if (!enabled || trailDurationPhys <= 0 || this.trailSamples === 0) {
+      return 0;
+    }
+    const startS = this.findTrailStartIndex(trailDurationPhys);
+    const activeSegCount = Math.max(0, this.trailSamples - 1 - startS);
+    const drawnBodies = this.trailTrackedCount;
+    // Each segment is 2 vertices * 7 floats = 14 floats (+1 live head segment per body)
+    return drawnBodies * (activeSegCount + 1) * 14;
+  }
+
   packTrailBuffer(
     out: Float32Array,
     trailDurationPhys: number,
@@ -2283,61 +2392,28 @@ export class GalaxySimulation {
         ? Math.atan2(syNow, sxNow)
         : 0;
 
-    // Skip expired leading segments once via binary search on monotonic timestamps
-    const cutoffTime = now - trailDurationPhys;
-    let lo = 0;
-    let hi = Math.max(0, samples - 1);
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      const idx1 = (oldestSlot + mid + 1) % ringLen;
-      if (this.trailTimes[idx1] <= cutoffTime) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-    const startS = lo;
-
-    // Build shared polyline index list capped at MAX_RENDER_TRAIL_SEGMENTS for smooth 120 FPS WebGL2 rendering
-    // while storing all up to 327,680 high-res points in the underlying trail ring buffer.
-    const activeSegCount = Math.max(0, samples - 1 - startS);
-    const drawnBodies = hasSelected ? Math.max(1, tracked - 1) : tracked;
-    const maxSegsPerBody = Math.max(
-      2,
-      Math.floor(MAX_RENDER_TRAIL_SEGMENTS / Math.max(1, drawnBodies))
-    );
-    const useDecimation = activeSegCount > maxSegsPerBody;
-    let emitCount = 0;
-    const emitList = this.emitListScratch;
-    if (useDecimation) {
-      const tailExact = Math.min(
-        activeSegCount,
-        Math.floor(maxSegsPerBody * 0.25)
-      );
-      const exactStartS = samples - 1 - tailExact;
-      const budgetOlder = Math.max(1, maxSegsPerBody - tailExact);
-      const spanOlder = Math.max(1, exactStartS - startS);
-      const stepStride = Math.max(1, Math.ceil(spanOlder / budgetOlder));
-
-      let lastKept = -1;
-      for (let s = startS; s < exactStartS; s++) {
-        const idx = (oldestSlot + s) % ringLen;
-        const remainBudget = maxSegsPerBody - emitCount - tailExact;
-        const mustKeep =
-          s === startS ||
-          s - lastKept >= stepStride ||
-          (this.trailIsBonus[idx] === 1 && remainBudget > Math.ceil((exactStartS - s) / stepStride));
-        if (mustKeep && emitCount < maxSegsPerBody - tailExact) {
-          emitList[emitCount++] = s;
-          lastKept = s;
+    // Skip expired leading segments once via binary search on monotonic timestamps.
+    // Emit every remaining simulation-step vertex 1:1 with zero resampling/decimation.
+    let startS = this.findTrailStartIndex(trailDurationPhys);
+    let drawnBodies = tracked;
+    if (hasSelected) {
+      for (let b = 0; b < tracked; b++) {
+        if (this.trailIndices[b] === sIdx) {
+          drawnBodies = Math.max(1, tracked - 1);
+          break;
         }
       }
-      for (let s = exactStartS; s < samples; s++) {
-        emitList[emitCount++] = s;
-      }
+    }
+    const maxSegsOut = Math.floor(out.length / 14);
+    const maxSegsPerBodyOut = Math.max(0, Math.floor(maxSegsOut / drawnBodies) - 1);
+    const activeSegCount = Math.max(0, samples - 1 - startS);
+    if (activeSegCount > maxSegsPerBodyOut) {
+      // Bounds-safety fallback only if a legacy fixed-size caller buffer wasn't grown:
+      // keep the newest contiguous per-step vertices rather than resampling.
+      startS = Math.max(startS, samples - 1 - maxSegsPerBodyOut);
     }
 
-    const emitEnd = useDecimation ? emitCount - 1 : samples - 1;
+    const emitEnd = samples - 1;
     let vCount = 0;
 
     for (let b = 0; b < tracked; b++) {
@@ -2375,11 +2451,9 @@ export class GalaxySimulation {
         ? Math.max(this.trailBodySpawnTime[b], this.selectedFollowSince)
         : this.trailBodySpawnTime[b];
 
-      for (let k = useDecimation ? 0 : startS; k < emitEnd; k++) {
-        const s0 = useDecimation ? emitList[k] : k;
-        const s1 = useDecimation ? emitList[k + 1] : k + 1;
-        const idx0 = (oldestSlot + s0) % ringLen;
-        const idx1 = (oldestSlot + s1) % ringLen;
+      for (let k = startS; k < emitEnd; k++) {
+        const idx0 = (oldestSlot + k) % ringLen;
+        const idx1 = (oldestSlot + k + 1) % ringLen;
         const t0 = this.trailTimes[idx0];
         const t1 = this.trailTimes[idx1];
         if (t0 < spawnTime) {
@@ -2904,6 +2978,7 @@ export class GalaxySimulation {
       starsPerBody,
       solverMode: this.regime.solverMode,
       backend: 'webgl2',
+      highFidelity: this.highFidelity,
       adaptiveFactor: this.lastAdaptiveFactor,
       regimeKind: this.regime.kind,
       lengthUnit: this.regime.lengthUnit,

@@ -1,12 +1,12 @@
 /// <reference types="@webgpu/types" />
 
+import { DEFAULT_HIFI_CONFIG } from '../presets';
 import { OrbitCamera } from '../render/camera';
 import {
-  computeTrailRingLen,
+  computeMaxTrailRingLen,
   DarkMatterHalo,
-  TRAIL_LEN,
+  TRAIL_INITIAL_RING_LEN,
   TRAIL_MAX_BODIES,
-  TRAIL_MAX_RING_LEN,
   TRAIL_TOTAL_SLOTS,
 } from '../sim/galaxySim';
 import {
@@ -18,11 +18,17 @@ import { computeMassSummary, MassSummary } from '../sim/massDistribution';
 import { MERGE_RAD_MIN_KPC, mergeRadiusToPhys } from '../sim/mergers';
 import { P3M_GRID_SIZE } from '../sim/p3m';
 import { buildTruncatedGreenKernel } from '../sim/pmSolver';
-import { computeScaleRegime, ScaleRegime } from '../sim/scaleRegime';
+import { bhCaptureMultiplierOverRs, C_LIGHT_KMS } from '../sim/relativity';
+import {
+  computeScaleRegime,
+  isRelativisticBHRegime,
+  ScaleRegime,
+} from '../sim/scaleRegime';
 import { buildRotationCurves, integratePreviewArc } from '../sim/telemetry';
 import {
   ColorMode,
   GalaxyPhase,
+  HighFidelityConfig,
   SelectedBodyInfo,
   SimConfig,
   SimStats,
@@ -91,8 +97,7 @@ const REGIME_KIND_INDEX: Record<ScaleRegime['kind'], number> = {
   galaxy: 3,
 };
 
-const SIM_UNIFORM_BYTES = 224;
-const C_LIGHT_KMS = 299792.458;
+const SIM_UNIFORM_BYTES = 256;
 
 function buildGreenKernel(
   radiusPhys: number,
@@ -159,6 +164,8 @@ export class WebGPUSimulationEngine {
   adaptiveTimestep = true;
   shortRangeP3M = true;
   relativisticGR = true;
+  highFidelity = false;
+  hiFiConfig: HighFidelityConfig = { ...DEFAULT_HIFI_CONFIG };
   mergersEnabled = false;
   mergeRadiusKpc = MERGE_RAD_MIN_KPC;
   private halos: DarkMatterHalo[] = [];
@@ -180,11 +187,11 @@ export class WebGPUSimulationEngine {
 
   private allocatedParticles = 0;
   private trailTrackedCount = 0;
-  private trailRingLen = TRAIL_LEN;
+  private trailRingLen = TRAIL_INITIAL_RING_LEN;
   private customTrailCursor = 0;
   private trailHead = 0;
   private trailSamples = 0;
-  private lastTrailSampleTime = 0;
+  private trailSampleTimes = new Float64Array(TRAIL_INITIAL_RING_LEN);
   private trailDurationFrac = 0.035;
   private trailDurationPhys = 0;
   private lastGridRadius = -1;
@@ -221,7 +228,8 @@ export class WebGPUSimulationEngine {
   private readonly trailIndicesBuf: GPUBuffer;
   private trailPosBuf: GPUBuffer;
   private allocatedTrailSlots = TRAIL_TOTAL_SLOTS;
-  private readonly selectedTrailPosBuf: GPUBuffer;
+  private selectedTrailPosBuf: GPUBuffer;
+  private allocatedSelectedTrailSlots = TRAIL_INITIAL_RING_LEN;
   private readonly bgStarsBuf: GPUBuffer;
   private gridVertsBuf: GPUBuffer;
   private readonly statsGpuBuf: GPUBuffer;
@@ -513,7 +521,7 @@ export class WebGPUSimulationEngine {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.selectedTrailPosBuf = device.createBuffer({
-      size: TRAIL_MAX_RING_LEN * 16,
+      size: TRAIL_INITIAL_RING_LEN * 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.statsGpuBuf = device.createBuffer({
@@ -675,9 +683,23 @@ export class WebGPUSimulationEngine {
       },
     };
 
+    const crispTrailBlend: GPUBlendState = {
+      color: {
+        srcFactor: 'src-alpha',
+        dstFactor: 'one',
+        operation: 'add',
+      },
+      alpha: {
+        srcFactor: 'zero',
+        dstFactor: 'one',
+        operation: 'add',
+      },
+    };
+
     const makeSceneRender = (
       code: string,
-      topology: GPUPrimitiveTopology = 'triangle-list'
+      topology: GPUPrimitiveTopology = 'triangle-list',
+      blend: GPUBlendState = additiveBlend
     ) => {
       const mod = device.createShaderModule({ code });
       return device.createRenderPipeline({
@@ -686,7 +708,7 @@ export class WebGPUSimulationEngine {
         fragment: {
           module: mod,
           entryPoint: 'fsMain',
-          targets: [{ format: 'rgba16float', blend: additiveBlend }],
+          targets: [{ format: 'rgba16float', blend }],
         },
         primitive: { topology },
       });
@@ -707,8 +729,16 @@ export class WebGPUSimulationEngine {
     };
 
     this.bgRenderPipe = makeSceneRender(BG_STARS_RENDER_WGSL);
-    this.gridRenderPipe = makeSceneRender(GRID_RENDER_WGSL, 'line-list');
-    this.trailRenderPipe = makeSceneRender(TRAILS_RENDER_WGSL, 'line-list');
+    this.gridRenderPipe = makeSceneRender(
+      GRID_RENDER_WGSL,
+      'line-list',
+      crispTrailBlend
+    );
+    this.trailRenderPipe = makeSceneRender(
+      TRAILS_RENDER_WGSL,
+      'triangle-list',
+      crispTrailBlend
+    );
     this.galaxyRenderPipe = makeSceneRender(GALAXY_PARTICLES_RENDER_WGSL);
     this.flashRenderPipe = makeSceneRender(MERGE_FLASH_RENDER_WGSL);
     this.brightPipe = makePostPipe(BRIGHT_EXTRACT_WGSL, 'rgba16float');
@@ -731,6 +761,7 @@ export class WebGPUSimulationEngine {
       starsPerBody: this.config.starCount / this.regime.effectiveBodies,
       solverMode: this.regime.solverMode,
       backend: 'webgpu',
+      highFidelity: this.highFidelity,
       adaptiveFactor: 1,
       regimeKind: this.regime.kind,
       lengthUnit: this.regime.lengthUnit,
@@ -916,15 +947,6 @@ export class WebGPUSimulationEngine {
       ],
     });
 
-    this.copySelectedTrailBG = d.createBindGroup({
-      layout: this.copySelectedTrailPipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.copyTrailUniformBuf } },
-        { binding: 1, resource: { buffer: this.trailPosBuf } },
-        { binding: 2, resource: { buffer: this.selectedTrailPosBuf } },
-      ],
-    });
-
     this.p3mClearBG = d.createBindGroup({
       layout: this.p3mClearPipe.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: { buffer: this.p3mHeadBuf } }],
@@ -969,6 +991,7 @@ export class WebGPUSimulationEngine {
         { binding: 1, resource: { buffer: this.posMassBuf } },
         { binding: 2, resource: { buffer: this.velRhoBuf } },
         { binding: 3, resource: { buffer: this.accBuf } },
+        { binding: 4, resource: { buffer: this.metaBuf } },
       ],
     });
 
@@ -1095,6 +1118,15 @@ export class WebGPUSimulationEngine {
       ],
     });
 
+    this.copySelectedTrailBG = d.createBindGroup({
+      layout: this.copySelectedTrailPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.copyTrailUniformBuf } },
+        { binding: 1, resource: { buffer: this.trailPosBuf } },
+        { binding: 2, resource: { buffer: this.selectedTrailPosBuf } },
+      ],
+    });
+
     this.pickStarBG = d.createBindGroup({
       layout: this.pickStarPipe.getBindGroupLayout(0),
       entries: [
@@ -1157,8 +1189,13 @@ export class WebGPUSimulationEngine {
     const dy = (2 * halfY) / GRID_NY;
     const dz = (2 * halfZ) / GRID_NZ;
     const fixedScale = 2e9 / Math.max(1e-12, this.totalBaryonMass);
-    const epsFrac =
-      this.count <= 10 ? 1e-5 : this.regime.kind === 'stellar' ? 0.015 : 0.035;
+    const epsFrac = isRelativisticBHRegime(this.config.morphology)
+      ? 1e-4
+      : this.count <= 10
+        ? 1e-5
+        : this.regime.kind === 'stellar'
+          ? 0.015
+          : 0.035;
 
     u32[0] = this.count;
     u32[1] = this.config.massDistribution === 'central-dominant' ? 1 : 0;
@@ -1193,7 +1230,10 @@ export class WebGPUSimulationEngine {
     f32[24] = this.config.gasCooling;
     f32[25] = 115 / Math.max(1e-6, this.regime.tDyn);
     f32[26] = 1 / Math.max(1e-12, this.refRho);
-    f32[27] = (epsFrac * R) ** 2;
+    const softScale = this.highFidelity
+      ? Math.max(0.1, Math.min(5.0, this.hiFiConfig.softeningScale))
+      : 1.0;
+    f32[27] = (epsFrac * R * softScale) ** 2;
 
     const vFloor = 0.08 * (R / Math.max(1e-6, this.regime.tDyn));
     f32[28] = timeValue;
@@ -1213,8 +1253,16 @@ export class WebGPUSimulationEngine {
       ? Math.max(1e-9, mergeRadiusToPhys(this.mergeRadiusKpc, this.regime.lengthUnit))
       : 0;
     f32[36] = typeof performance !== 'undefined' ? performance.now() * 0.001 : 0;
-    const cPhys = C_LIGHT_KMS / Math.max(1e-9, this.regime.velToKmS);
-    u32[37] = this.relativisticGR ? 1 : 0;
+    const cScale = this.highFidelity
+      ? Math.max(0.001, Math.min(1.0, this.hiFiConfig.speedOfLightScale))
+      : 1.0;
+    const cPhys = (C_LIGHT_KMS * cScale) / Math.max(1e-9, this.regime.velToKmS);
+    const grFlags =
+      (this.relativisticGR ? 1 : 0) |
+      (this.highFidelity ? 2 : 0) |
+      (this.highFidelity && this.hiFiConfig.gr25PN ? 4 : 0) |
+      (this.highFidelity && this.hiFiConfig.ismGasPressure ? 8 : 0);
+    u32[37] = grFlags;
     f32[38] = 1 / (cPhys * cPhys);
     u32[39] = Math.min(2, this.halos.length);
 
@@ -1245,6 +1293,32 @@ export class WebGPUSimulationEngine {
     } else {
       f32.fill(0, 48, 56);
     }
+
+    const vChar = R / Math.max(1e-6, this.regime.tDyn);
+    const cs =
+      this.highFidelity && this.hiFiConfig.ismGasPressure
+        ? Math.max(0, Math.min(0.25, this.hiFiConfig.ismSoundSpeedFrac)) * vChar
+        : 0;
+    const bhSpin = this.highFidelity
+      ? Math.max(0, Math.min(0.998, this.hiFiConfig.bhSpin))
+      : 0;
+    const captureMult = this.highFidelity
+      ? bhCaptureMultiplierOverRs(this.hiFiConfig.bhCaptureMode, bhSpin)
+      : 1.0;
+
+    f32[56] = softScale;
+    f32[57] = this.highFidelity
+      ? Math.max(0.005, Math.min(0.12, this.hiFiConfig.turningTolerance))
+      : 0.08;
+    f32[58] = bhSpin;
+    f32[59] = captureMult;
+
+    f32[60] = this.highFidelity
+      ? Math.max(16, Math.min(256, Math.round(this.hiFiConfig.p3mNeighborCap)))
+      : 48;
+    f32[61] = cs * cs;
+    f32[62] = this.refRho;
+    f32[63] = 0;
   }
 
   private initLiveHalos(haloInits?: DarkMatterHaloInit[]): void {
@@ -1350,26 +1424,35 @@ export class WebGPUSimulationEngine {
     this.trailDurationFrac = Math.min(1.0, Math.max(0.0002, frac));
     this.trailDurationPhys =
       this.trailDurationFrac * this.regime.maxTrailDuration;
-    if (this.disposed) return;
-    const targetRingLen = computeTrailRingLen(
-      this.trailTrackedCount,
-      this.trailDurationFrac
-    );
-    if (targetRingLen !== this.trailRingLen) {
-      this.repackTrailRing(targetRingLen, this.trailTrackedCount);
-    }
   }
 
   private repackTrailRing(newRingLen: number, existingTracked: number): void {
     const oldRingLen = this.trailRingLen;
+    if (
+      newRingLen === oldRingLen &&
+      this.trailTrackedCount * newRingLen <= this.allocatedTrailSlots
+    ) {
+      return;
+    }
     const keepSamples = Math.min(this.trailSamples, newRingLen);
     const oldestSlot =
       (this.trailHead - keepSamples + oldRingLen) % oldRingLen;
 
     const trackedSlots = Math.max(1, existingTracked, this.trailTrackedCount);
-    const neededSlots = Math.max(this.allocatedTrailSlots, trackedSlots * newRingLen);
+    const neededSlots = Math.max(
+      this.allocatedTrailSlots,
+      trackedSlots * newRingLen
+    );
+    const neededSelSlots = Math.max(
+      this.allocatedSelectedTrailSlots,
+      newRingLen
+    );
     const nextPosBuf = this.device.createBuffer({
       size: neededSlots * 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    const nextSelBuf = this.device.createBuffer({
+      size: neededSelSlots * 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
@@ -1394,6 +1477,8 @@ export class WebGPUSimulationEngine {
           { binding: 0, resource: { buffer: this.repackUniformBuf } },
           { binding: 1, resource: { buffer: this.trailPosBuf } },
           { binding: 2, resource: { buffer: nextPosBuf } },
+          { binding: 3, resource: { buffer: this.selectedTrailPosBuf } },
+          { binding: 4, resource: { buffer: nextSelBuf } },
         ],
       });
       const enc = this.device.createCommandEncoder();
@@ -1405,14 +1490,64 @@ export class WebGPUSimulationEngine {
       this.device.queue.submit([enc.finish()]);
     }
 
+    const nextTimes = new Float64Array(
+      Math.max(newRingLen, this.trailSampleTimes.length)
+    );
+    for (let s = 0; s < keepSamples; s++) {
+      nextTimes[s] = this.trailSampleTimes[(oldestSlot + s) % oldRingLen];
+    }
+    this.trailSampleTimes = nextTimes;
+
     const oldPosBuf = this.trailPosBuf;
+    const oldSelBuf = this.selectedTrailPosBuf;
     this.trailPosBuf = nextPosBuf;
+    this.selectedTrailPosBuf = nextSelBuf;
     this.allocatedTrailSlots = neededSlots;
+    this.allocatedSelectedTrailSlots = neededSelSlots;
     this.trailRingLen = newRingLen;
     this.trailSamples = keepSamples;
     this.trailHead = keepSamples % newRingLen;
     oldPosBuf.destroy();
+    oldSelBuf.destroy();
     this.rebuildParticleBindGroups();
+  }
+
+  private ensureTrailCapacityForSteps(
+    additionalSteps: number,
+    dtPhys: number,
+    activeTrailDur: number
+  ): void {
+    const tracked = this.trailTrackedCount;
+    if (tracked === 0 || additionalSteps <= 0 || activeTrailDur <= 0) return;
+    const maxRingLen = computeMaxTrailRingLen(tracked);
+    if (this.trailRingLen >= maxRingLen) return;
+    if (this.trailSamples + additionalSteps <= this.trailRingLen) return;
+
+    const oldestSlot =
+      this.trailSamples === 0
+        ? 0
+        : (this.trailHead - this.trailSamples + this.trailRingLen) %
+          this.trailRingLen;
+    const stepsUntilOverwrite = Math.max(
+      1,
+      this.trailRingLen - this.trailSamples + 1
+    );
+    const overwriteTime = this.timeValue + stepsUntilOverwrite * dtPhys;
+    const oldestAgeAtOverwrite =
+      overwriteTime - this.trailSampleTimes[oldestSlot];
+
+    if (oldestAgeAtOverwrite < activeTrailDur) {
+      let nextRingLen = this.trailRingLen;
+      while (
+        nextRingLen < maxRingLen &&
+        nextRingLen < this.trailSamples + additionalSteps
+      ) {
+        nextRingLen = Math.min(maxRingLen, nextRingLen * 2);
+      }
+      if (nextRingLen > this.trailRingLen) {
+        this.repackTrailRing(nextRingLen, tracked);
+      }
+    }
   }
 
   private writeSimUniforms(
@@ -1496,7 +1631,8 @@ export class WebGPUSimulationEngine {
       pass.setBindGroup(0, this.pmGatherBG);
       pass.dispatchWorkgroups(partWGs);
 
-      if (this.shortRangeP3M && this.count > 1000 && this.count <= 25000) {
+      const p3mMaxN = this.highFidelity ? 100000 : 25000;
+      if (this.shortRangeP3M && this.count > 1000 && this.count <= p3mMaxN) {
         pass.setPipeline(this.p3mClearPipe);
         pass.setBindGroup(0, this.p3mClearBG);
         pass.dispatchWorkgroups(Math.ceil(P3M_GRID_SIZE / 256));
@@ -1540,7 +1676,6 @@ export class WebGPUSimulationEngine {
     this.customTrailCursor = 0;
     this.trailHead = 0;
     this.trailSamples = 0;
-    this.lastTrailSampleTime = 0;
     this.selectedBodyIdx = null;
     this.selectedFollowSince = -1e9;
     this.cachedSelectedInfo = null;
@@ -1605,11 +1740,12 @@ export class WebGPUSimulationEngine {
     this.device.queue.writeBuffer(this.velRhoBuf, 0, velRhoData);
     this.device.queue.writeBuffer(this.metaBuf, 0, metaData);
 
-    // Populate strided trail tracer indices & adaptive per-body ring capacity
+    // Populate strided trail tracer indices & compact initial ring (grows dynamically on demand)
     const tracked = Math.min(n, TRAIL_MAX_BODIES);
     this.trailTrackedCount = tracked;
-    const nextRingLen = computeTrailRingLen(tracked, this.trailDurationFrac);
-    const neededSlots = Math.max(TRAIL_TOTAL_SLOTS, tracked * nextRingLen);
+    const initRingLen = TRAIL_INITIAL_RING_LEN;
+    const neededSlots = Math.max(TRAIL_TOTAL_SLOTS, tracked * initRingLen);
+    let trailBufRebuilt = false;
     if (neededSlots > this.allocatedTrailSlots) {
       this.trailPosBuf.destroy();
       this.trailPosBuf = this.device.createBuffer({
@@ -1617,9 +1753,24 @@ export class WebGPUSimulationEngine {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       this.allocatedTrailSlots = neededSlots;
+      trailBufRebuilt = true;
+    }
+    if (initRingLen > this.allocatedSelectedTrailSlots) {
+      this.selectedTrailPosBuf.destroy();
+      this.selectedTrailPosBuf = this.device.createBuffer({
+        size: initRingLen * 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.allocatedSelectedTrailSlots = initRingLen;
+      trailBufRebuilt = true;
+    }
+    if (trailBufRebuilt) {
       this.rebuildParticleBindGroups();
     }
-    this.trailRingLen = nextRingLen;
+    this.trailRingLen = initRingLen;
+    if (this.trailSampleTimes.length < initRingLen) {
+      this.trailSampleTimes = new Float64Array(initRingLen);
+    }
     this.trailDurationPhys =
       this.trailDurationFrac * this.regime.maxTrailDuration;
     const indices = new Uint32Array(TRAIL_MAX_BODIES);
@@ -1666,6 +1817,7 @@ export class WebGPUSimulationEngine {
     tPass.end();
     this.device.queue.submit([enc.finish()]);
 
+    this.trailSampleTimes[this.trailHead] = this.timeValue;
     this.trailHead = (this.trailHead + 1) % this.trailRingLen;
     this.trailSamples = 1;
   }
@@ -1748,16 +1900,15 @@ export class WebGPUSimulationEngine {
 
     let b: number;
     if (this.trailTrackedCount < TRAIL_MAX_BODIES) {
+      const prevTracked = this.trailTrackedCount;
       b = this.trailTrackedCount++;
-      const nextRingLen = computeTrailRingLen(
-        this.trailTrackedCount,
-        this.trailDurationFrac
-      );
+      const maxRingLen = computeMaxTrailRingLen(this.trailTrackedCount);
+      const targetRingLen = Math.min(this.trailRingLen, maxRingLen);
       if (
-        nextRingLen < this.trailRingLen ||
+        targetRingLen < this.trailRingLen ||
         this.trailTrackedCount * this.trailRingLen > this.allocatedTrailSlots
       ) {
-        this.repackTrailRing(nextRingLen, this.trailTrackedCount - 1);
+        this.repackTrailRing(targetRingLen, prevTracked);
       }
     } else {
       b = TRAIL_MAX_BODIES - 32 + (this.customTrailCursor++ % 32);
@@ -1784,6 +1935,7 @@ export class WebGPUSimulationEngine {
       blankBody
     );
 
+    this.ensureTrailCapacityForSteps(1, 0, this.trailDurationPhys);
     this.writeSimUniforms(this.regime.dtPhys, -1.0, this.simUniformFwdBuf);
     this.writeSimUniforms(this.regime.dtPhys, 1.0, this.simUniformInvBuf);
     this.writeSimUniforms(this.regime.dtPhys, -1.0, this.trailUniformBuf);
@@ -1797,7 +1949,7 @@ export class WebGPUSimulationEngine {
     tPass.end();
     this.device.queue.submit([enc.finish()]);
 
-    this.lastTrailSampleTime = this.timeValue;
+    this.trailSampleTimes[this.trailHead] = this.timeValue;
     this.trailHead = (this.trailHead + 1) % this.trailRingLen;
     if (this.trailSamples < this.trailRingLen) {
       this.trailSamples++;
@@ -1896,10 +2048,21 @@ export class WebGPUSimulationEngine {
       this.config.starCount += Math.max(k, Math.round(starsPerBody * totalMassMultiplier));
     }
 
-    const b =
-      this.trailTrackedCount < TRAIL_MAX_BODIES
-        ? this.trailTrackedCount++
-        : TRAIL_MAX_BODIES - 32 + (this.customTrailCursor++ % 32);
+    let b: number;
+    if (this.trailTrackedCount < TRAIL_MAX_BODIES) {
+      const prevTracked = this.trailTrackedCount;
+      b = this.trailTrackedCount++;
+      const maxRingLen = computeMaxTrailRingLen(this.trailTrackedCount);
+      const targetRingLen = Math.min(this.trailRingLen, maxRingLen);
+      if (
+        targetRingLen < this.trailRingLen ||
+        this.trailTrackedCount * this.trailRingLen > this.allocatedTrailSlots
+      ) {
+        this.repackTrailRing(targetRingLen, prevTracked);
+      }
+    } else {
+      b = TRAIL_MAX_BODIES - 32 + (this.customTrailCursor++ % 32);
+    }
     this.localTrailIndices[b] = baseIdx;
     this.trailSpawnTimes[b] = this.timeValue;
     this.device.queue.writeBuffer(
@@ -1922,6 +2085,7 @@ export class WebGPUSimulationEngine {
       blankBody
     );
 
+    this.ensureTrailCapacityForSteps(1, 0, this.trailDurationPhys);
     this.writeSimUniforms(this.regime.dtPhys, -1.0, this.simUniformFwdBuf);
     this.writeSimUniforms(this.regime.dtPhys, 1.0, this.simUniformInvBuf);
     this.writeSimUniforms(this.regime.dtPhys, -1.0, this.trailUniformBuf);
@@ -1935,7 +2099,7 @@ export class WebGPUSimulationEngine {
     tPass.end();
     this.device.queue.submit([enc.finish()]);
 
-    this.lastTrailSampleTime = this.timeValue;
+    this.trailSampleTimes[this.trailHead] = this.timeValue;
     this.trailHead = (this.trailHead + 1) % this.trailRingLen;
     if (this.trailSamples < this.trailRingLen) {
       this.trailSamples++;
@@ -1989,7 +2153,8 @@ export class WebGPUSimulationEngine {
 
   /**
    * Advances the simulation by `numSubsteps` of `dtPhys` directly on the GPU
-   * and records smooth trail vertices paced to keep the full Trail Duration intact.
+   * and records strictly 1 trail vertex per simulation step, dynamically expanding
+   * ring capacity on demand without skipping or resampling.
    */
   stepBatch(
     dtPhys: number,
@@ -1999,8 +2164,6 @@ export class WebGPUSimulationEngine {
     if (numSubsteps <= 0 || this.disposed) return;
 
     const activeTrailDur = trailDurationOverride ?? this.trailDurationPhys;
-    const minInterval =
-      activeTrailDur > 0 ? activeTrailDur / (this.trailRingLen * 0.88) : 0;
 
     this.stepLiveHalos(dtPhys * numSubsteps);
     this.writeSimUniforms(dtPhys, -1.0, this.simUniformFwdBuf);
@@ -2012,30 +2175,24 @@ export class WebGPUSimulationEngine {
     while (remaining > 0) {
       const chunk = Math.min(remaining, MAX_STEP_BATCH);
       remaining -= chunk;
+      this.ensureTrailCapacityForSteps(chunk, dtPhys, activeTrailDur);
       let uploadCount = 0;
 
       for (let s = 0; s < chunk; s++) {
         this.timeValue += dtPhys;
-        if (
-          this.trailSamples === 0 ||
-          this.timeValue - this.lastTrailSampleTime >= minInterval
-        ) {
-          this.packSimUniforms(
-            this.trailBatchArr,
-            uploadCount * SIM_UNIFORM_BYTES,
-            dtPhys,
-            -1.0,
-            this.trailHead,
-            this.timeValue
-          );
-          this.trailStepSlot[s] = uploadCount++;
-          this.lastTrailSampleTime = this.timeValue;
-          this.trailHead = (this.trailHead + 1) % this.trailRingLen;
-          if (this.trailSamples < this.trailRingLen) {
-            this.trailSamples++;
-          }
-        } else {
-          this.trailStepSlot[s] = -1;
+        this.packSimUniforms(
+          this.trailBatchArr,
+          uploadCount * SIM_UNIFORM_BYTES,
+          dtPhys,
+          -1.0,
+          this.trailHead,
+          this.timeValue
+        );
+        this.trailStepSlot[s] = uploadCount++;
+        this.trailSampleTimes[this.trailHead] = this.timeValue;
+        this.trailHead = (this.trailHead + 1) % this.trailRingLen;
+        if (this.trailSamples < this.trailRingLen) {
+          this.trailSamples++;
         }
       }
 
@@ -2282,13 +2439,33 @@ export class WebGPUSimulationEngine {
     u32[38] = this.config.massDistribution === 'central-dominant' ? 1 : 0;
     u32[39] = REGIME_KIND_INDEX[this.regime.kind];
 
-    const oldestSlot =
-      (this.trailHead - this.trailSamples + this.trailRingLen) %
-      this.trailRingLen;
-    u32[40] = this.trailSamples;
-    u32[41] = oldestSlot;
+    const samples = this.trailSamples;
+    const ringLen = this.trailRingLen;
+    const rawOldestSlot =
+      samples === 0 ? 0 : (this.trailHead - samples + ringLen) % ringLen;
+    let startS = 0;
+    if (samples > 1 && trailDur > 0) {
+      const cutoffTime = this.timeValue - trailDur;
+      let lo = 0;
+      let hi = samples - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const idx1 = (rawOldestSlot + mid + 1) % ringLen;
+        if (this.trailSampleTimes[idx1] <= cutoffTime) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      startS = lo;
+    }
+    const activeTrailSamples = Math.max(0, samples - startS);
+    const activeOldestSlot =
+      ringLen > 0 ? (rawOldestSlot + startS) % ringLen : 0;
+    u32[40] = activeTrailSamples;
+    u32[41] = activeOldestSlot;
     u32[42] = this.trailTrackedCount;
-    u32[43] = this.trailRingLen;
+    u32[43] = ringLen;
 
     const hasSelected =
       this.selectedBodyIdx !== null &&
@@ -2304,7 +2481,7 @@ export class WebGPUSimulationEngine {
         ? 2.4
         : 1.0;
     f32[50] = typeof performance !== 'undefined' ? performance.now() * 0.001 : 0;
-    f32[51] = 0;
+    f32[51] = Math.max(0.3, visual.trailWidth);
 
     this.device.queue.writeBuffer(
       this.renderUniformBuf,
@@ -2314,12 +2491,12 @@ export class WebGPUSimulationEngine {
 
     const enc = this.device.createCommandEncoder();
 
-    // 1. HDR Scene Pass
+    // 1. HDR Scene Pass (alpha = 0 bloom mask; stars/flashes write alpha, trails stay crisp)
     const scenePass = enc.beginRenderPass({
       colorAttachments: [
         {
           view: this.sceneView!,
-          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
           loadOp: 'clear',
           storeOp: 'store',
         },
@@ -2336,10 +2513,10 @@ export class WebGPUSimulationEngine {
       scenePass.draw(this.gridVertexCount);
     }
 
-    if (visual.showTrails && this.trailSamples > 0 && this.trailTrackedCount > 0) {
+    if (visual.showTrails && activeTrailSamples > 0 && this.trailTrackedCount > 0) {
       scenePass.setPipeline(this.trailRenderPipe);
       scenePass.setBindGroup(0, this.trailRenderBG);
-      scenePass.draw(this.trailTrackedCount * this.trailSamples * 2);
+      scenePass.draw(6, this.trailTrackedCount * activeTrailSamples);
     }
 
     scenePass.setPipeline(this.galaxyRenderPipe);
@@ -2539,6 +2716,7 @@ export class WebGPUSimulationEngine {
       pass.end();
       this.device.queue.submit([enc.finish()]);
     } else {
+      this.ensureTrailCapacityForSteps(1, 0, this.trailDurationPhys);
       this.selectedFollowSince = this.timeValue;
       const blankSel = new Float32Array(this.trailRingLen * 4);
       for (let t = 0; t < this.trailRingLen; t++) {
@@ -2554,7 +2732,7 @@ export class WebGPUSimulationEngine {
       pass.end();
       this.device.queue.submit([enc.finish()]);
 
-      this.lastTrailSampleTime = this.timeValue;
+      this.trailSampleTimes[this.trailHead] = this.timeValue;
       this.trailHead = (this.trailHead + 1) % this.trailRingLen;
       if (this.trailSamples < this.trailRingLen) {
         this.trailSamples++;
@@ -2641,6 +2819,7 @@ export class WebGPUSimulationEngine {
     return {
       ...this.cachedStats,
       fps,
+      highFidelity: this.highFidelity,
       timeValue: this.timeValue,
       phase: this.classifyPhase(this.cachedStats.diskFlatness),
     };
@@ -2897,6 +3076,7 @@ export class WebGPUSimulationEngine {
       starsPerBody,
       solverMode: this.regime.solverMode,
       backend: 'webgpu',
+      highFidelity: this.highFidelity,
       adaptiveFactor: this.adaptiveTimestep ? this.lastAdaptiveFactor : 1,
       regimeKind: this.regime.kind,
       lengthUnit: this.regime.lengthUnit,

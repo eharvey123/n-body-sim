@@ -1,27 +1,24 @@
 import { Crosshair, Plus, RotateCw, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ControlPanel } from './components/ControlPanel';
-import { TelemetryPanel } from './components/TelemetryPanel';
 import { TimelineBar } from './components/TimelineBar';
 import { TopHud } from './components/TopHud';
 import { WebGPUSimulationEngine } from './gpu/webgpuEngine';
 import {
+  DEFAULT_HIFI_CONFIG,
   DEFAULT_SIM_CONFIG,
   DEFAULT_VISUAL_CONFIG,
   GALAXY_PRESETS,
 } from './presets';
 import { OrbitCamera } from './render/camera';
 import { GalaxyRenderer } from './render/galaxyRenderer';
-import {
-  GalaxySimulation,
-  MAX_RENDER_TRAIL_SEGMENTS,
-  TRAIL_MAX_BODIES,
-} from './sim/galaxySim';
+import { GalaxySimulation } from './sim/galaxySim';
 import { SimWorkerClient } from './sim/simWorkerClient';
 import { computeFrameSubstepCeiling } from './sim/scaleRegime';
 import { RollingRateCounter } from './sim/telemetry';
 import {
   CameraPreset,
+  HighFidelityConfig,
   SelectedBodyInfo,
   SimConfig,
   SimStats,
@@ -48,8 +45,18 @@ function configsEqual(a: SimConfig, b: SimConfig): boolean {
   );
 }
 
-const MAX_TRAIL_FLOATS =
-  (MAX_RENDER_TRAIL_SEGMENTS + TRAIL_MAX_BODIES * 2) * 2 * 7;
+const INITIAL_TRAIL_FLOATS = 65_536;
+
+function growTrailFloatCap(currentCap: number, neededFloats: number): number {
+  let cap = Math.max(INITIAL_TRAIL_FLOATS, currentCap);
+  while (cap < neededFloats) {
+    cap =
+      cap < 4_194_304
+        ? cap * 2
+        : Math.ceil((cap * 1.5) / 4096) * 4096;
+  }
+  return cap;
+}
 
 interface DragLaunchState {
   startX: number;
@@ -98,7 +105,7 @@ export function App() {
   const renderBufRef = useRef<Float32Array>(
     new Float32Array(DEFAULT_SIM_CONFIG.particleCount * 7)
   );
-  const trailBufRef = useRef<Float32Array>(new Float32Array(MAX_TRAIL_FLOATS));
+  const trailBufRef = useRef<Float32Array>(new Float32Array(INITIAL_TRAIL_FLOATS));
 
   const [activeConfig, setActiveConfig] =
     useState<SimConfig>(DEFAULT_SIM_CONFIG);
@@ -111,7 +118,7 @@ export function App() {
   const [visualConfig, setVisualConfig] = useState<VisualConfig>(
     DEFAULT_VISUAL_CONFIG
   );
-  const [playing, setPlaying] = useState(true);
+  const [playing, setPlaying] = useState(false);
   const [timeStepScale, setTimeStepScale] = useState(1.0);
   const [hudVisible, setHudVisible] = useState(true);
   const [addStarMode, setAddStarMode] = useState(false);
@@ -311,10 +318,61 @@ export function App() {
     (presetId: string) => {
       const preset = GALAXY_PRESETS.find((p) => p.id === presetId);
       if (!preset) return;
+      const prevPreset = GALAXY_PRESETS.find((p) => p.id === activePresetId);
       const merged: SimConfig = {
         ...DEFAULT_SIM_CONFIG,
         ...preset.config,
       };
+
+      let nextVisual: VisualConfig | null = null;
+      if (preset.recommendedVisual) {
+        const { hiFiConfig: hiFiOver, ...visOver } = preset.recommendedVisual;
+        nextVisual = {
+          ...visualRef.current,
+          ...visOver,
+          hiFiConfig: {
+            ...DEFAULT_HIFI_CONFIG,
+            ...(hiFiOver ?? {}),
+          },
+        };
+      } else if (prevPreset?.recommendedVisual) {
+        // Switching away from a GR showcase preset back to a standard system:
+        // restore default Fast mode and disable auto-enabled mergers cleanly.
+        nextVisual = {
+          ...visualRef.current,
+          highFidelity: DEFAULT_VISUAL_CONFIG.highFidelity,
+          hiFiConfig: { ...DEFAULT_HIFI_CONFIG },
+          mergersEnabled: DEFAULT_VISUAL_CONFIG.mergersEnabled,
+          mergeRadiusKpc: DEFAULT_VISUAL_CONFIG.mergeRadiusKpc,
+          trailDurationFrac: DEFAULT_VISUAL_CONFIG.trailDurationFrac,
+        };
+      }
+
+      if (nextVisual) {
+        visualRef.current = nextVisual;
+        setVisualConfig(nextVisual);
+        if (simRef.current) {
+          simRef.current.highFidelity = nextVisual.highFidelity;
+          simRef.current.hiFiConfig = { ...nextVisual.hiFiConfig };
+          simRef.current.relativisticGR = nextVisual.relativisticGR;
+          simRef.current.mergersEnabled = nextVisual.mergersEnabled;
+          simRef.current.mergeRadiusKpc = nextVisual.mergeRadiusKpc;
+          simRef.current.setTrailDurationFrac(nextVisual.trailDurationFrac);
+        }
+        if (gpuEngineRef.current) {
+          gpuEngineRef.current.highFidelity = nextVisual.highFidelity;
+          gpuEngineRef.current.hiFiConfig = { ...nextVisual.hiFiConfig };
+          gpuEngineRef.current.relativisticGR = nextVisual.relativisticGR;
+          gpuEngineRef.current.mergersEnabled = nextVisual.mergersEnabled;
+          gpuEngineRef.current.mergeRadiusKpc = nextVisual.mergeRadiusKpc;
+          gpuEngineRef.current.setTrailDurationFrac(nextVisual.trailDurationFrac);
+        }
+        setStats((prev) => ({
+          ...prev,
+          highFidelity: nextVisual!.highFidelity,
+        }));
+      }
+
       setActivePresetId(preset.id);
       setDraftConfig(merged);
       applyConfigAndReset(merged, false);
@@ -323,7 +381,7 @@ export function App() {
           .radiusPhys ?? merged.cloudRadius;
       cameraRef.current?.setPreset('oblique', radiusPhys);
     },
-    [applyConfigAndReset]
+    [activePresetId, applyConfigAndReset]
   );
 
   const handleStepOnce = useCallback(() => {
@@ -360,7 +418,7 @@ export function App() {
     setPlaying(false);
     const dt = sim.regime.dtPhys * timeStepScaleRef.current;
     sim.step(dt);
-    if (sim.mergersEnabled && sim.count > 128) {
+    if (sim.mergersEnabled && sim.count > sim.float64Limit) {
       sim.resolveMergers();
     }
     setStats((prev) => sim.getStats(prev.fps));
@@ -385,6 +443,36 @@ export function App() {
         const enabled = Boolean(value);
         if (simRef.current) simRef.current.relativisticGR = enabled;
         if (gpuEngineRef.current) gpuEngineRef.current.relativisticGR = enabled;
+      } else if (key === 'highFidelity') {
+        const enabled = Boolean(value);
+        if (simRef.current) simRef.current.highFidelity = enabled;
+        if (gpuEngineRef.current) gpuEngineRef.current.highFidelity = enabled;
+        const autoEnableGR = enabled && !visualRef.current.relativisticGR;
+        if (autoEnableGR) {
+          if (simRef.current) simRef.current.relativisticGR = true;
+          if (gpuEngineRef.current) gpuEngineRef.current.relativisticGR = true;
+        }
+        if (simWorkerRef.current) {
+          const nextVisual = {
+            ...visualRef.current,
+            highFidelity: enabled,
+            ...(autoEnableGR ? { relativisticGR: true } : {}),
+          };
+          simWorkerRef.current.updateVisualProps(
+            autoEnableGR
+              ? { highFidelity: enabled, relativisticGR: true }
+              : { highFidelity: enabled },
+            nextVisual,
+            cameraRef.current?.forwardDir ?? [0, 0, -1]
+          );
+        }
+        setStats((prev) => ({ ...prev, highFidelity: enabled }));
+        setVisualConfig((prev) => ({
+          ...prev,
+          highFidelity: enabled,
+          ...(autoEnableGR ? { relativisticGR: true } : {}),
+        }));
+        return;
       } else if (key === 'corotatingFrame') {
         const enabled = Boolean(value);
         if (simRef.current) simRef.current.corotatingFrame = enabled;
@@ -414,6 +502,51 @@ export function App() {
     },
     []
   );
+
+  const handleUpdateHiFiConfig = useCallback(
+    <K extends keyof HighFidelityConfig>(
+      key: K,
+      value: HighFidelityConfig[K]
+    ) => {
+      const nextHiFi: HighFidelityConfig = {
+        ...visualRef.current.hiFiConfig,
+        [key]: value,
+      };
+      if (simRef.current) simRef.current.hiFiConfig = { ...nextHiFi };
+      if (gpuEngineRef.current) gpuEngineRef.current.hiFiConfig = { ...nextHiFi };
+      if (simWorkerRef.current) {
+        const nextVisual = {
+          ...visualRef.current,
+          hiFiConfig: nextHiFi,
+        };
+        simWorkerRef.current.updateVisualProps(
+          { hiFiConfig: nextHiFi },
+          nextVisual,
+          cameraRef.current?.forwardDir ?? [0, 0, -1]
+        );
+      }
+      setVisualConfig((prev) => ({ ...prev, hiFiConfig: nextHiFi }));
+    },
+    []
+  );
+
+  const handleResetHiFiConfig = useCallback(() => {
+    const nextHiFi: HighFidelityConfig = { ...DEFAULT_HIFI_CONFIG };
+    if (simRef.current) simRef.current.hiFiConfig = { ...nextHiFi };
+    if (gpuEngineRef.current) gpuEngineRef.current.hiFiConfig = { ...nextHiFi };
+    if (simWorkerRef.current) {
+      const nextVisual = {
+        ...visualRef.current,
+        hiFiConfig: nextHiFi,
+      };
+      simWorkerRef.current.updateVisualProps(
+        { hiFiConfig: nextHiFi },
+        nextVisual,
+        cameraRef.current?.forwardDir ?? [0, 0, -1]
+      );
+    }
+    setVisualConfig((prev) => ({ ...prev, hiFiConfig: nextHiFi }));
+  }, []);
 
   const handleSelectCameraPreset = useCallback((preset: CameraPreset) => {
     const radiusPhys =
@@ -448,6 +581,8 @@ export function App() {
         gpu.setTrailDurationFrac(visualRef.current.trailDurationFrac);
         gpu.shortRangeP3M = visualRef.current.shortRangeP3M;
         gpu.relativisticGR = visualRef.current.relativisticGR;
+        gpu.highFidelity = visualRef.current.highFidelity;
+        gpu.hiFiConfig = { ...visualRef.current.hiFiConfig };
         gpu.mergersEnabled = visualRef.current.mergersEnabled;
         gpu.mergeRadiusKpc = visualRef.current.mergeRadiusKpc;
         setHdrActive(gpu.isHdrActive());
@@ -723,6 +858,8 @@ export function App() {
       sim.setTrailDurationFrac(visualRef.current.trailDurationFrac);
       sim.shortRangeP3M = visualRef.current.shortRangeP3M;
       sim.relativisticGR = visualRef.current.relativisticGR;
+      sim.highFidelity = visualRef.current.highFidelity;
+      sim.hiFiConfig = { ...visualRef.current.hiFiConfig };
       sim.corotatingFrame = visualRef.current.corotatingFrame;
       sim.mergersEnabled = visualRef.current.mergersEnabled;
       sim.mergeRadiusKpc = visualRef.current.mergeRadiusKpc;
@@ -764,7 +901,7 @@ export function App() {
           );
           if (
             sim.mergersEnabled &&
-            sim.count > 128 &&
+            sim.count > sim.float64Limit &&
             (sim.count <= 100_000 || ++mergeFrameTick % 3 === 0)
           ) {
             sim.resolveMergers();
@@ -806,9 +943,20 @@ export function App() {
           vis.colorMode,
           camera.forwardDir
         );
+        const trailDurPhys =
+          vis.trailDurationFrac * sim.regime.maxTrailDuration;
+        const neededTrailFloats = sim.getRequiredTrailFloats(
+          trailDurPhys,
+          vis.showTrails
+        );
+        if (neededTrailFloats > trailBufRef.current.length) {
+          trailBufRef.current = new Float32Array(
+            growTrailFloatCap(trailBufRef.current.length, neededTrailFloats)
+          );
+        }
         const trailVertCount = sim.packTrailBuffer(
           trailBufRef.current,
-          vis.trailDurationFrac * sim.regime.maxTrailDuration,
+          trailDurPhys,
           vis.showTrails
         );
         const flashes = sim.consumeMergerFlashes();
@@ -1611,8 +1759,6 @@ export function App() {
         onToggleHud={() => setHudVisible((v) => !v)}
       />
 
-      <TelemetryPanel stats={stats} hudVisible={hudVisible} />
-
       {hudVisible && (
         <>
           <ControlPanel
@@ -1631,6 +1777,8 @@ export function App() {
             onSelectPreset={handleSelectPreset}
             onToggleAutoApply={setAutoApplyOnRelease}
             onUpdateVisual={handleUpdateVisual}
+            onUpdateHiFiConfig={handleUpdateHiFiConfig}
+            onResetHiFiConfig={handleResetHiFiConfig}
           />
 
           <TimelineBar

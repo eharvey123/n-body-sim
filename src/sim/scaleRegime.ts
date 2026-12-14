@@ -3,8 +3,21 @@ import {
   ScaleRegimeKind,
   SimConfig,
   SolverMode,
+  SystemMorphology,
   TimeUnit,
 } from '../types';
+
+export function isRelativisticBHRegime(
+  morphology?: SystemMorphology
+): boolean {
+  return (
+    morphology === 'bbh-inspiral' ||
+    morphology === 'sgr-a-rosette' ||
+    morphology === 'kerr-frame-drag' ||
+    morphology === 'isco-accretion' ||
+    morphology === 'triple-bh-kozai'
+  );
+}
 
 export interface ScaleRegime {
   kind: ScaleRegimeKind;
@@ -50,7 +63,30 @@ export function computeScaleRegime(config: SimConfig): ScaleRegime {
   let velToKmS: number;
   let trailsEnabled: boolean;
 
-  if (starCount <= 25) {
+  const isRelBH = isRelativisticBHRegime(config.morphology);
+
+  if (isRelBH) {
+    kind = 'stellar';
+    lengthUnit = 'AU';
+    timeUnit = 'yr';
+    G = 39.4784176; // AU^3 / (M_sun * yr^2)
+    radiusPhys = config.cloudRadius;
+    baryonMass =
+      config.morphology === 'bbh-inspiral'
+        ? 4.0e8
+        : config.morphology === 'sgr-a-rosette'
+          ? 4.3e7
+          : config.morphology === 'kerr-frame-drag'
+            ? 1.0e8
+            : config.morphology === 'isco-accretion'
+              ? 2.0e8
+              : 2.7e8; // triple-bh-kozai (6e7 + 6e7 + 1.5e8)
+    dmWeight = 0;
+    coreAnchorWeight = 0;
+    coolingWeight = 0;
+    velToKmS = 4.74047; // 1 AU/yr in km/s
+    trailsEnabled = true;
+  } else if (starCount <= 25) {
     kind = 'stellar';
     lengthUnit = 'AU';
     timeUnit = 'yr';
@@ -115,7 +151,11 @@ export function computeScaleRegime(config: SimConfig): ScaleRegime {
   let baseRatePerSec: number;
   let epochDuration: number;
 
-  if (kind === 'galaxy') {
+  if (isRelBH) {
+    dtPhys = tDyn * 0.0045;
+    baseRatePerSec = tDyn * 0.32;
+    epochDuration = 16 * tDyn;
+  } else if (kind === 'galaxy') {
     // Keep Milky Way baseline near 1.5 Myr/step and 25 Myr/s while scaling for other masses
     const mwScale = tDyn / 115;
     dtPhys = Math.max(0.25, Math.min(4.0, 1.5 * mwScale));
@@ -138,7 +178,11 @@ export function computeScaleRegime(config: SimConfig): ScaleRegime {
   const baseTrailDuration =
     kind === 'stellar' ? epochDuration * 12.0 : epochDuration * 6.0;
   const maxTrailDuration =
-    starCount <= 50 ? baseTrailDuration * 10.0 : baseTrailDuration;
+    isRelBH
+      ? epochDuration * 40.0
+      : starCount <= 50
+        ? baseTrailDuration * 10.0
+        : baseTrailDuration;
 
   return {
     kind,

@@ -218,6 +218,23 @@ export function TopHud({
               >
                 {stats.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'}
               </span>
+              {stats.highFidelity && (
+                <span
+                  title="High-Fidelity Physics Pipeline active: 2× isolated vacuum FFT, 1PN+2.5PN GW radiation reaction, Float64 Yoshida-4 ≤512, P³M ≤100k, ISM gas pressure"
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 700,
+                    letterSpacing: '0.04em',
+                    padding: '2px 6px',
+                    borderRadius: 6,
+                    background: 'rgba(139, 92, 246, 0.24)',
+                    color: '#ddd6fe',
+                    border: '1px solid rgba(167, 139, 250, 0.48)',
+                  }}
+                >
+                  Hi-Fi GR
+                </span>
+              )}
             </div>
 
             <div

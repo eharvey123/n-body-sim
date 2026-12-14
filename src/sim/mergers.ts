@@ -160,9 +160,10 @@ export class MergerSolver {
     radiusPhys: number,
     rMerge: number,
     totalBaryonMass: number,
-    dtWindow = 0
+    dtWindow = 0,
+    bhHorizonFactor = 0
   ): MergerResult | null {
-    if (count < 2 || rMerge <= 0) return null;
+    if (count < 2 || (rMerge <= 0 && bhHorizonFactor <= 0)) return null;
     this.ensureScratch(count);
 
     for (let i = 0; i < count; i++) {
@@ -181,12 +182,19 @@ export class MergerSolver {
         const vxi = vel[i3];
         const vyi = vel[i3 + 1];
         const vzi = vel[i3 + 2];
+        const mi = mass[i];
+        const isBHi = type[i] === 3;
         for (let j = i + 1; j < count; j++) {
           const j3 = j * 3;
           const dx = pos[j3] - xi;
           const dy = pos[j3 + 1] - yi;
           const dz = pos[j3 + 2] - zi;
-          let hit = dx * dx + dy * dy + dz * dz <= rMergeSq;
+          let pairRSq = rMergeSq;
+          if (bhHorizonFactor > 0 && (isBHi || type[j] === 3)) {
+            const rs = bhHorizonFactor * (mi + mass[j]);
+            if (rs > rMerge) pairRSq = rs * rs;
+          }
+          let hit = dx * dx + dy * dy + dz * dz <= pairRSq;
           if (!hit && dtWindow > 0) {
             const dvx = vel[j3] - vxi;
             const dvy = vel[j3 + 1] - vyi;
@@ -197,7 +205,7 @@ export class MergerSolver {
               if (v2 > 1e-24) {
                 const tau = Math.min(dtWindow, rv / v2);
                 const r2 = dx * dx + dy * dy + dz * dz;
-                hit = r2 - 2 * tau * rv + tau * tau * v2 <= rMergeSq;
+                hit = r2 - 2 * tau * rv + tau * tau * v2 <= pairRSq;
               }
             }
           }
@@ -267,6 +275,8 @@ export class MergerSolver {
         const vxi = vel[i3];
         const vyi = vel[i3 + 1];
         const vzi = vel[i3 + 2];
+        const mi = mass[i];
+        const isBHi = type[i] === 3;
 
         const xLo = cx > 0 ? cx - 1 : 0;
         const xHi = cx < nx - 1 ? cx + 1 : nx - 1;
@@ -292,7 +302,12 @@ export class MergerSolver {
                   const dy = pos[j3 + 1] - py;
                   const dz = pos[j3 + 2] - pz;
                   const r2 = dx * dx + dy * dy + dz * dz;
-                  let hit = r2 <= rMergeSq;
+                  let pairRSq = rMergeSq;
+                  if (bhHorizonFactor > 0 && (isBHi || type[j] === 3)) {
+                    const rs = bhHorizonFactor * (mi + mass[j]);
+                    if (rs > rMerge) pairRSq = rs * rs;
+                  }
+                  let hit = r2 <= pairRSq;
                   if (!hit && dtWindow > 0) {
                     const dvx = vel[j3] - vxi;
                     const dvy = vel[j3 + 1] - vyi;
@@ -302,7 +317,7 @@ export class MergerSolver {
                       const v2 = dvx * dvx + dvy * dvy + dvz * dvz;
                       if (v2 > 1e-24) {
                         const tau = Math.min(dtWindow, rv / v2);
-                        hit = r2 - 2 * tau * rv + tau * tau * v2 <= rMergeSq;
+                        hit = r2 - 2 * tau * rv + tau * tau * v2 <= pairRSq;
                       }
                     }
                   }
@@ -321,7 +336,12 @@ export class MergerSolver {
                   const dy = pos[j3 + 1] - py;
                   const dz = pos[j3 + 2] - pz;
                   const r2 = dx * dx + dy * dy + dz * dz;
-                  let hit = r2 <= rMergeSq;
+                  let pairRSq = rMergeSq;
+                  if (bhHorizonFactor > 0 && (isBHi || type[j] === 3)) {
+                    const rs = bhHorizonFactor * (mi + mass[j]);
+                    if (rs > rMerge) pairRSq = rs * rs;
+                  }
+                  let hit = r2 <= pairRSq;
                   if (!hit && dtWindow > 0) {
                     const dvx = vel[j3] - vxi;
                     const dvy = vel[j3 + 1] - vyi;
@@ -331,7 +351,7 @@ export class MergerSolver {
                       const v2 = dvx * dvx + dvy * dvy + dvz * dvz;
                       if (v2 > 1e-24) {
                         const tau = Math.min(dtWindow, rv / v2);
-                        hit = r2 - 2 * tau * rv + tau * tau * v2 <= rMergeSq;
+                        hit = r2 - 2 * tau * rv + tau * tau * v2 <= pairRSq;
                       }
                     }
                   }
